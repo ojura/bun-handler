@@ -69,12 +69,19 @@ PE32_PLUS_MAGIC = 0x20B
 PE_SCN_CNT_INITIALIZED_DATA = 0x40
 PE_SECURITY_DIRECTORY_INDEX = 4
 
-# Current standalone-module-graph flags. Bits 0-4 affect runtime policy but add
-# no records. Bits 5-9 append records immediately after the module table, in
+# Current standalone-module-graph flags. Bits 0-3 control runtime autoloading;
+# bit 4 describes source placement. These bits do not add records. Bits 5-9 append records immediately after the module table, in
 # bit order. Bit 10 is descriptive only; bits 11-12 add a prelinked graph/map
 # and an eight-byte runtime-options record. Bit 13 adds a linked bytecode
 # payload descriptor and six region ends. Unknown higher bits remain refused.
 # Schema reference: Bun StandaloneModuleGraph.rs Flags/from_bytes/to_bytes.
+BUN_FLAG_DISABLE_DEFAULT_ENV_FILES = 1 << 0
+BUN_FLAG_DISABLE_AUTOLOAD_BUNFIG = 1 << 1
+BUN_FLAG_DISABLE_AUTOLOAD_TSCONFIG = 1 << 2
+BUN_FLAG_DISABLE_AUTOLOAD_PACKAGE_JSON = 1 << 3
+BUN_AUTOLOAD_FLAGS = (BUN_FLAG_DISABLE_DEFAULT_ENV_FILES | BUN_FLAG_DISABLE_AUTOLOAD_BUNFIG
+                      | BUN_FLAG_DISABLE_AUTOLOAD_TSCONFIG | BUN_FLAG_DISABLE_AUTOLOAD_PACKAGE_JSON)
+BUN_RUNTIME_HAS_JIT_POLICY = 1 << 1
 BUN_FLAG_SOURCE_TEXT_CONTIGUOUS = 1 << 4
 BUN_FLAG_HAS_SOURCE_HASHES = 1 << 5
 BUN_FLAG_HAS_BUILTIN_BYTECODE = 1 << 6
@@ -93,6 +100,11 @@ BUN_KNOWN_FLAGS = (1 << 14) - 1
 # Invalid Rust enum discriminants are not merely unsupported values; reading
 # them as `Loader` is undefined behaviour in the runtime.
 BUN_MAX_LOADER = 21
+BUN_JS_LOADERS = {0: "jsx", 1: "js", 2: "ts", 3: "tsx"}
+BUN_LOADER_FILE = 5
+BUN_LOADER_NAPI = 10
+BUN_LOADER_TEXT = 13
+BUN_TEXT_ENCODINGS = {0: "utf-8", 1: "latin-1", 2: "utf-16-le"}
 
 # `append_bytecode_aligned` arranges every module/builtin bytecode payload and
 # the shared bytecode string table on a 128-byte runtime address.
@@ -118,7 +130,7 @@ ENTRYPOINT_ORIGIN_SUFFIX = "entrypoints/cli.js"
 _MULTI_MODULE_HEADER = b"// bun_handler multi-module bundle v1"
 _MULTI_MODULE_MARKER = b"\n// bun_handler module 6e0d7c9f5a3b4d2184f176c2 "
 
-_JS_LOADERS = frozenset((0, 1, 2, 3))  # JSX, JS, TS, TSX
+_JS_LOADERS = frozenset(BUN_JS_LOADERS)
 
 
 class BunFormatError(Exception):
@@ -1351,7 +1363,7 @@ class BunImage:
         raw = self.read_field(rec, "contents")
         encoding = rec["encoding"]
         try:
-            codec = {0: "utf-8", 1: "latin-1", 2: "utf-16-le"}[encoding]
+            codec = BUN_TEXT_ENCODINGS[encoding]
             if encoding == 1 and raw.isascii():
                 source = raw
             else:
@@ -2952,6 +2964,15 @@ def _write_new_executable(path, data):
     _write_new_file(path, data, mode=0o700)
 
 
+def _check_compile_output(path):
+    """Reject a known bad destination before executing the compiler."""
+    if os.path.lexists(path):
+        raise FileExistsError(f"output already exists: {path}")
+    directory = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(directory):
+        raise NotADirectoryError(f"output directory does not exist or is not a directory: {directory}")
+
+
 def _usage():
     print("usage: bun_handler.py <command> <binary> [args]", file=sys.stderr)
     print("  detect <binary>                 print detected format", file=sys.stderr)
@@ -2959,6 +2980,8 @@ def _usage():
     print("  extract [--strict] <binary> [out.js]  extract complete patchable JS", file=sys.stderr)
     print("    modules and extract read a tweakcc full rebuild with the tweakcc reader;", file=sys.stderr)
     print("    --strict refuses it instead", file=sys.stderr)
+    print("  compile <runtime> <build.json> <new-output>  execute its embedded Bun compiler", file=sys.stderr)
+    print("  recompile <runtime> <new-output> [--source edited.js]  rebuild its embedded graph", file=sys.stderr)
     print("  selftest <binary>               run byte-stability gates, then test_bun_handler.py", file=sys.stderr)
     print("  recover-tweakcc <binary> <new-output> [--reference <original>]", file=sys.stderr)
     print("  compact <binary> <reference> <new-output>  recover verified append overhead", file=sys.stderr)
@@ -2988,8 +3011,12 @@ def main(argv):
     cmd = argv[0]
     path = argv[1]
     if cmd == "detect":
-        with open(path, "rb") as f:
-            print(detect_format(f.read()))
+        try:
+            with open(path, "rb") as f:
+                print(detect_format(f.read()))
+        except OSError as exc:
+            print(f"detect failed: {exc}", file=sys.stderr)
+            return 1
         return 0
     if cmd == "modules":
         args, strict = _without_strict(argv[1:])
@@ -3029,8 +3056,66 @@ def main(argv):
         else:
             sys.stdout.buffer.write(js)
         return 0
+    if cmd == "compile":
+        if len(argv) != 4:
+            _usage()
+            return 2
+        import json
+        # python -I omits the script directory; compiler helpers are siblings.
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from embedded_compiler import compile_with_embedded_runtime, EmbeddedCompileError
+        try:
+            _check_compile_output(argv[3])
+            with open(path, "rb") as stream:
+                runtime = stream.read()
+            with open(argv[2], encoding="utf-8") as stream:
+                try:
+                    options = json.load(stream)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"{argv[2]}:{exc.lineno}:{exc.colno}: {exc.msg}") from exc
+            result = compile_with_embedded_runtime(
+                runtime, options, working_directory=os.path.dirname(os.path.abspath(argv[2])))
+            _write_new_executable(argv[3], result.executable)
+        except (OSError, ValueError, EmbeddedCompileError) as exc:
+            print(f"compile failed: {exc}", file=sys.stderr)
+            return 1
+        print(f"wrote {argv[3]} ({len(result.executable)} bytes), compiled with "
+              f"Bun {result.runtime_version} ({result.runtime_revision})")
+        for diagnostic in result.diagnostics:
+            print(diagnostic, file=sys.stderr)
+        return 0
+    if cmd == "recompile":
+        if len(argv) not in (3, 5) or (len(argv) == 5 and argv[3] != "--source"):
+            _usage()
+            return 2
+        # python -I omits the script directory; compiler helpers are siblings.
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from embedded_compiler import EmbeddedCompileError
+        from recompile_graph import recompile_with_embedded_runtime
+        try:
+            _check_compile_output(argv[2])
+            with open(path, "rb") as stream:
+                runtime = stream.read()
+            modified_source = None
+            if len(argv) == 5:
+                with open(argv[4], "rb") as stream:
+                    modified_source = stream.read()
+            result = recompile_with_embedded_runtime(runtime, modified_source)
+            _write_new_executable(argv[2], result.executable)
+        except (OSError, ValueError, EmbeddedCompileError) as exc:
+            print(f"recompile failed: {exc}", file=sys.stderr)
+            return 1
+        print(f"wrote {argv[2]} ({len(result.executable)} bytes), rebuilt with "
+              f"Bun {result.runtime_version} ({result.runtime_revision})")
+        for diagnostic in result.diagnostics:
+            print(diagnostic, file=sys.stderr)
+        return 0
     if cmd == "selftest":
-        return _selftest(path)
+        try:
+            return _selftest(path)
+        except (OSError, BunFormatError, NotImplementedError) as exc:
+            print(f"selftest failed: {exc}", file=sys.stderr)
+            return 1
     if cmd == "recover-tweakcc":
         if len(argv) not in (3, 5) or (len(argv) == 5 and argv[3] != "--reference"):
             _usage()

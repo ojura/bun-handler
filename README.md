@@ -1,8 +1,8 @@
 # bun-handler
 
 `bun_handler.py` reads and rewrites the JavaScript inside Claude Code's native
-executables, which `bun build --compile` produces. It uses only the Python
-standard library (`hashlib`, `os`, `struct`, `subprocess`, `sys`, `tempfile`).
+executables, which `bun build --compile` produces. Its reader, writer and compiler
+orchestration use the Python standard library.
 The repository also includes synthetic tests and runtime validation scripts.
 
 ```sh
@@ -17,6 +17,8 @@ python3 bun_handler.py modules --strict /path/to/claude
 python3 bun_handler.py detect <binary>
 python3 bun_handler.py modules [--strict] <binary>
 python3 bun_handler.py extract [--strict] <binary> [out.js]
+python3 bun_handler.py compile <runtime> <build.json> <new-output>
+python3 bun_handler.py recompile <runtime> <new-output> [--source edited.js]
 python3 bun_handler.py selftest <binary>
 python3 bun_handler.py recover-tweakcc <binary> <new-output> [--reference <original>]
 python3 bun_handler.py compact <binary> <reference> <new-output>
@@ -59,6 +61,105 @@ changed since extraction. `split_extracted_js()`, `changed_js_modules()` and
 
 `BunImage(data).source_modules()` lists the JavaScript module records, and
 `read_source(record)` gives a module's source as strict UTF-8.
+
+## Compile with the embedded runtime
+
+`compile` and `recompile` execute a modified copy of the supplied Linux x64
+executable. That copy calls its own `Bun.build()`; an untouched copy supplies the
+native runtime for the output. Use a trusted executable and source project,
+including any build-time macros. A separate Bun installation is not required.
+
+To compile a source project, write a JSON-compatible `Bun.build` configuration:
+
+```json
+{
+  "entrypoints": ["./src/cli.ts"],
+  "root": ".",
+  "format": "esm",
+  "splitting": true
+}
+```
+
+Then run:
+
+```sh
+python3 bun_handler.py compile original-claude build.json compiled-app
+```
+
+The virtual entrypoint of a project build is `/$bunfs/root/claude`; the output
+file can have any name. This keeps the result within the reader's accepted
+entrypoint names. Relative paths are resolved from the configuration file's
+directory. The command sets `target: "bun"`, enables bytecode, and controls
+`compile`, `outfile` and `outdir`; omit those output settings from the JSON.
+Both ESM and CJS output are supported. Compiler failures include diagnostics in
+the error message. Successful builds return any diagnostics in
+`CompileResult.diagnostics`.
+
+To rebuild the executable's existing module graph:
+
+```sh
+python3 bun_handler.py recompile original-claude rebuilt-claude
+```
+
+To rebuild edited source, keep the module marker lines from `extract`:
+
+```sh
+python3 bun_handler.py extract --strict original-claude edited.js
+# Edit the JavaScript inside the module records.
+python3 bun_handler.py recompile original-claude patched-claude --source edited.js
+```
+
+`recompile` retains every original JavaScript module as an entrypoint so computed
+imports can still use its name. Dependencies of each original module stay as
+runtime imports, including relative paths and runtime-provided packages. The
+bundler cannot move their bodies into another chunk and change `import.meta.url`.
+Printing each module separately also preserves the observed function and class
+names. A separate entrypoint includes resources without loading them
+in the main program. Text resources are decoded according to their stored
+encoding, and their input filenames are reconstructed so Bun emits the original
+resource names. The result must retain every original module name, resource
+loader and resource value.
+
+For a graph with resources, the additional entrypoint is
+`/$bunfs/root/.bun-handler-resources.js`, or an unused numbered name if that
+name already exists. It is visible to bunfs directory listings and imports,
+although `Bun.embeddedFiles` omits JavaScript modules. Recompiling a previous
+rebuild retains its existing helper and adds another one. Use the original
+executable with `--source` for successive source edits.
+
+For an edited module, existing runtime dependencies are preserved. New imports
+resolved by Bun must refer to existing graph entries, builtins or explicit
+absolute filesystem paths. The latter remain runtime dependencies. An edit
+cannot add a new bundled package; use `compile` from a source project for that.
+Calls that Bun leaves for runtime, such as computed imports and
+`import.meta.require`, retain that runtime behavior.
+
+The compiler generates fresh bytecode, source hashes, module metadata and a
+prelinked module graph, and reprints each JavaScript module. The output must have
+exactly the original module names plus the declared resource entrypoint.
+The native runtime, autoload settings, runtime-option bytes and embedded runtime
+arguments are checked against the input. This includes `--zero-fill-buffers`
+in current releases. The normal source repacker continues to invalidate caches
+only for edited modules; compilation is an explicit operation.
+
+The graph rebuilder supports ESM graphs with an entrypoint at the bunfs root and
+Bun-generated text-resource names. Unsupported layouts and runtime options that
+the build API cannot preserve are reported as errors.
+
+The library interfaces return `CompileResult`, with `executable` bytes,
+`runtime_version`, `runtime_revision` and `diagnostics`:
+
+```python
+from embedded_compiler import compile_with_embedded_runtime
+from recompile_graph import recompile_with_embedded_runtime
+
+compiled = compile_with_embedded_runtime(original, build_options,
+                                         working_directory="/path/to/project")
+rebuilt = recompile_with_embedded_runtime(original, modified_source)
+```
+
+Both functions accept a `timeout` in seconds, defaulting to 300. Their temporary
+runtime copies and source directories are removed after the build.
 
 ## Use as a submodule
 
@@ -232,7 +333,7 @@ proxy variables at the closed loopback port. Trace `execve`, `connect`, `sendto`
 From the repository root:
 
 ```sh
-# 380 synthetic tests using in-memory executable fixtures.
+# Synthetic binary tests, compiler orchestration tests and real process-group checks.
 python3 -I -B -m unittest discover -s . -v
 ```
 
@@ -246,6 +347,12 @@ python3 /path/to/bun-handler/test_bun_handler.py /path/to/disposable-claude-copy
 
 # Additional runtime checks for linked bytecode.
 python3 /path/to/bun-handler/validate_linked_bytecode.py /path/to/disposable-claude-copy
+
+# Compile fixtures with the embedded runtime, then exercise their generated code.
+python3 /path/to/bun-handler/validate_embedded_compiler.py /path/to/disposable-claude-copy
+
+# Rebuild the application, compare startup and local-API behavior, then rebuild edited source.
+python3 /path/to/bun-handler/validate_recompile.py /path/to/disposable-claude-copy
 ```
 
 For randomized checks, set `handler` to the absolute clone path and run from a
