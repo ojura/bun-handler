@@ -1,4 +1,5 @@
 """Exercise compiler process groups with owned shell fixtures, not Bun binaries."""
+import errno
 import os
 from pathlib import Path
 import signal
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import embedded_compiler as compiler
 
@@ -14,7 +16,7 @@ import embedded_compiler as compiler
 def alive(pid):
     try:
         stat = Path(f'/proc/{pid}/stat').read_text()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
     return stat[stat.rfind(')') + 2:].split()[0] != 'Z'
 
@@ -51,6 +53,25 @@ def cleanup(root):
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+class ProcessStateTests(unittest.TestCase):
+    def test_missing_stat_file_means_the_process_exited(self):
+        with mock.patch.object(Path, 'read_text', side_effect=FileNotFoundError):
+            self.assertFalse(alive(123))
+
+    def test_process_disappearing_during_read_means_it_exited(self):
+        with mock.patch.object(Path, 'read_text', side_effect=ProcessLookupError):
+            self.assertFalse(alive(123))
+
+    def test_other_stat_read_errors_are_not_hidden(self):
+        for error in (PermissionError(errno.EACCES, 'Permission denied'),
+                      OSError(errno.EIO, 'Input/output error')):
+            with self.subTest(error=error), \
+                    mock.patch.object(Path, 'read_text', side_effect=error):
+                with self.assertRaises(type(error)) as caught:
+                    alive(123)
+                self.assertIs(caught.exception, error)
 
 
 @unittest.skipUnless(sys.platform == 'linux', 'process-group checks use Linux /proc')
