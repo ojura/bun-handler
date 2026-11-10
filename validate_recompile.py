@@ -199,6 +199,95 @@ def hooks_worker(executable, home, failure_marker=None):
         os.close(master)
 
 
+def check_recompile_options(runtime):
+    with tempfile.TemporaryDirectory(prefix='bun-recompile-options-') as temporary:
+        root = Path(temporary)
+        banner = '// Copyright compiler validation\n// Version: fixture\n'
+        (root / 'seed.js').write_text('console.log("seed");')
+        (root / 'helper.js').write_text('export const untouched=42;')
+        options = {'entrypoints': ['./seed.js', './helper.js'], 'root': '.',
+                   'splitting': True, 'banner': banner}
+        original = compile_with_embedded_runtime(runtime, options, working_directory=root)
+        image = h.BunImage(original.executable)
+        entry = image.entrypoint_module()
+        source = ('// @bun @bytecode\n' + banner +
+                  'Object.defineProperty(process,"browser",{value:true,configurable:true});'
+                  'function probe(){function collision(){return 3}return collision;}'
+                  'console.log(JSON.stringify({environment:process.env.NODE_ENV,'
+                  'browser:process.browser,unbound:typeof collision,'
+                  'name:probe().name,value:probe()()}));').encode()
+        source_only = h.repack_module_sources(original.executable,
+            [(entry['index'], entry['name_bytes'], source)], expected_sha256=None)
+        modified = h.extract_js(source_only)
+        rebuilt = recompile_with_embedded_runtime(original.executable, modified)
+        before, after = root / 'before', root / 'after'
+        h._write_new_executable(before, source_only)
+        h._write_new_executable(after, rebuilt.executable)
+        state = root / 'state'
+        state.mkdir()
+        env = _environment(state)
+        env['NODE_ENV'] = 'production'
+        old_stdout, old_stderr = run(before, [], env)
+        new_stdout, new_stderr = run(after, [], env)
+        assert old_stderr == new_stderr == ''
+        old, new = json.loads(old_stdout), json.loads(new_stdout)
+        assert old['name'] == 'collision' and new['name'] != old['name'], (old, new)
+        assert {k: v for k, v in old.items() if k != 'name'} == \
+               {k: v for k, v in new.items() if k != 'name'}, (old, new)
+        assert new['environment'] == 'production' and new['browser'] is True
+        print(json.dumps({'case': 'runtime-environment-reads', 'matched': True}), flush=True)
+        print(json.dumps({'case': 'nested-function-name-change', 'module': entry['name_str'],
+                          'before': old['name'], 'after': new['name'],
+                          'effect': 'function name and stack text can change'}), flush=True)
+        output = h.BunImage(rebuilt.executable)
+        for module in output.source_modules():
+            assert module['bytecode'][1], module['name_str']
+            assert output.read_source(module).startswith(('// @bun @bytecode\n' + banner).encode()), module['name_str']
+        print(json.dumps({'case': 'shared-banner', 'modules': len(output.source_modules()),
+                          'copyright_and_version_preserved': True}), flush=True)
+
+        invalid = ('// @bun @bytecode\n' + banner + 'with({}){};').encode()
+        bad_source = h.repack_module_sources(original.executable,
+            [(entry['index'], entry['name_bytes'], invalid)], expected_sha256=None)
+        try:
+            recompile_with_embedded_runtime(original.executable, h.extract_js(bad_source))
+        except EmbeddedCompileError as error:
+            assert 'did not generate bytecode' in str(error) and entry['name_str'] in str(error), str(error)
+            assert 'build diagnostic:' in str(error), str(error)
+            print(json.dumps({'case': 'missing-module-bytecode', 'refused': True,
+                              'module': entry['name_str'], 'error': str(error)}), flush=True)
+        else:
+            raise AssertionError('the module without bytecode was accepted')
+        del bad_source
+        try:
+            recompile_with_embedded_runtime(source_only)
+        except EmbeddedCompileError as error:
+            assert 'unsupported compiler template' in str(error) and '--source edited.js' in str(error), str(error)
+            print(json.dumps({'case': 'repacked-template', 'refused_before_build': True,
+                              'error': str(error)}), flush=True)
+        else:
+            raise AssertionError('expected the non-page-aligned fixture template to be refused')
+        del source_only, rebuilt, output, image
+
+        (root / 'seed.js').write_bytes(source)
+        for label, definitions, expected in (
+            ('project-defaults', None, ('development', False)),
+            ('project-explicit-defines', {'process.env.NODE_ENV': '"caller-defined"',
+                                         'process.browser': 'true'}, ('caller-defined', True)),
+        ):
+            config = dict(options)
+            if definitions is not None:
+                config['define'] = definitions
+            result = compile_with_embedded_runtime(runtime, config, working_directory=root)
+            executable = root / label
+            h._write_new_executable(executable, result.executable)
+            stdout, stderr = run(executable, [], env)
+            values = json.loads(stdout)
+            assert stderr == '' and (values['environment'], values['browser']) == expected, values
+            print(json.dumps({'case': label, 'values': values}), flush=True)
+            executable.unlink()
+
+
 def check_module_reflection(runtime):
     with tempfile.TemporaryDirectory(prefix='bun-module-reflection-') as temporary:
         root = Path(temporary)
@@ -382,6 +471,7 @@ def check_singletons_and_cycles(runtime):
 def main(binary):
     binary = Path(binary).resolve()
     data = binary.read_bytes()
+    check_recompile_options(data)
     check_module_reflection(data)
     check_singletons_and_cycles(data)
     source = h.extract_js(data)

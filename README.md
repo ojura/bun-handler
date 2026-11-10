@@ -91,9 +91,26 @@ file can have any name. This keeps the result within the reader's accepted
 entrypoint names. Relative paths are resolved from the configuration file's
 directory. The command sets `target: "bun"`, enables bytecode, and controls
 `compile`, `outfile` and `outdir`; omit those output settings from the JSON.
-Both ESM and CJS output are supported. Compiler failures include diagnostics in
-the error message. Successful builds return any diagnostics in
-`CompileResult.diagnostics`.
+Both ESM and CJS output are supported. Every output JavaScript module must have
+bytecode; otherwise the build fails and names the module by its bunfs path.
+Compiler failures include diagnostics in the error message. Successful builds
+return diagnostics in `CompileResult.diagnostics`; the CLI labels them
+`build diagnostic:` and prints them before its success line.
+
+Project compilation uses Bun's build-time defaults unless the configuration
+changes them. In the tested embedded runtimes, a dotted `process.env.NODE_ENV`
+read becomes `"development"` with the default options, even if the resulting
+program runs with `NODE_ENV=production`. To keep that read at runtime, add:
+
+```json
+"define": {"process.env.NODE_ENV": "process.env.NODE_ENV"}
+```
+
+Explicit caller definitions are kept. Bun also substitutes some `process`
+properties and CommonJS globals. Free `__dirname` and `__filename` references
+can embed the source project's absolute path on the build machine. These are
+bundler transformations, not changes made by the binary reader. The source
+transformations described below also matter when compiling a project.
 
 To rebuild the executable's existing module graph:
 
@@ -110,15 +127,19 @@ python3 bun_handler.py recompile original-claude patched-claude --source edited.
 ```
 
 `recompile` retains every original JavaScript module as an entrypoint so computed
-imports can still use its name. Dependencies of each original module stay as
-runtime imports, including relative paths and runtime-provided packages. The
-bundler cannot move their bodies into another chunk and change `import.meta.url`.
-Printing each module separately also preserves the observed function and class
-names. A separate entrypoint includes resources without loading them
-in the main program. Text resources are decoded according to their stored
-encoding, and their input filenames are reconstructed so Bun emits the original
-resource names. The result must retain every original module name, resource
-loader and resource value.
+imports can still use its name. Imports that Bun retains remain runtime imports,
+including relative paths and runtime-provided packages; it can remove unused
+built-in imports. The bundler cannot move their bodies into another chunk and
+change `import.meta.url`.
+Separate compilation does not preserve every function name. Bun can rename
+nested bindings that share a name with an unbound name elsewhere in the module;
+this changes explicit or inferred function names, stack frames and function
+source text even when references still resolve to the same binding.
+A separate entrypoint includes resources without loading them in the main
+program. Text resources are decoded according to their stored encoding, and
+their input filenames are reconstructed so Bun emits the original resource
+names. The result must retain every original module name, resource loader and
+resource value.
 
 For a graph with resources, the additional entrypoint is
 `/$bunfs/root/.bun-handler-resources.js`, or an unused numbered name if that
@@ -142,9 +163,67 @@ arguments are checked against the input. This includes `--zero-fill-buffers`
 in current releases. The normal source repacker continues to invalidate caches
 only for edited modules; compilation is an explicit operation.
 
+### Source transformations
+
+`recompile` runs every module, edited or not, through Bun's bundler with
+`minify: false`. This prevents additional minification but does not turn off
+constant folding, unused-code removal or other rewrites. Reprinting changes
+`Function.prototype.toString()` results, error-message source snippets and stack
+line/column positions. Position-based tools or vendor source maps may therefore
+point at the wrong source after a rebuild.
+
+Graph recompilation defines `process.env.NODE_ENV` and `process.browser` as
+themselves so those expressions remain runtime reads. Unlike project `compile`,
+its build configuration is fixed. Other transformations observed with the tested
+Bun runtimes include:
+
+- Some `process` properties, including `platform` and `arch`, become constants.
+- Because every module is an entrypoint, Bun can replace `import.meta.main` with
+  `true` even in modules that the application imports as dependencies.
+- CommonJS expressions such as `typeof require`, free `exports`/`module` and
+  `require.main === module` are rewritten. Free `__dirname`/`__filename` can become
+  paths into a temporary build directory that is removed afterward.
+- Top-level `let`/`const` declarations can become `var`, and unused reads before
+  lexical initialization can disappear. This changes when a `ReferenceError`
+  occurs. Calls marked `@__PURE__` can be removed even if the call has an effect.
+- Anonymous default exports can receive a generated name instead of `"default"`.
+- Escaping non-ASCII template or regular-expression text can change tagged
+  templates' raw values or a regular expression's `.source`.
+
+An edited module containing these constructs undergoes the same transformations
+as an unedited module. The ordinary source repacker does not use the bundler:
+`repack_with_js` retains unedited source/caches and lets the runtime compile edited
+source. Use that interface when exact source preservation is required instead
+of newly generated persistent bytecode.
+
+Bun normally drops ordinary banner comments. `recompile` passes the complete
+leading comments shared by every input JavaScript module through Bun's `banner`
+option, excluding the bytecode marker that Bun generates itself. This retains
+shared copyright and `// Version:` comments and checks that they remain before
+the output code. Comments specific to one module are still subject to Bun's
+printing rules. Keeping the shared banner does not establish compatibility with
+an external source or catalog extractor.
+
+### Supported compiler templates
+
 The graph rebuilder supports ESM graphs with an entrypoint at the bunfs root and
 Bun-generated text-resource names. Unsupported layouts and runtime options that
 the build API cannot preserve are reported as errors.
+
+A runnable executable can still be unsuitable as a compiler template. Bun's
+Linux x64 writer requires a replaceable `.bun` payload: it starts on a 4096-byte
+page boundary immediately after the linked sections, and its page-rounded end
+matches the end of the highest, fully file-backed LOAD segment. A length-changing
+source repack can violate that condition. The compiler checks the template before
+building and explains the failed condition. For graph edits, use the original
+executable plus `--source edited.js`, not a length-changing repack as the runtime.
+
+These checks follow the public
+[ELF writer at Bun commit `38acc20`](https://github.com/oven-sh/bun/blob/38acc2018d047cc7bcd0b5cfd2869bee169d7f5f/src/exe_format/elf.rs#L454-L514).
+The exact private Bun revisions embedded in the tested Claude releases were not
+retrievable; their observed refusals agree with these layout conditions.
+`BunSectionAlreadyWritten` reports a template-layout refusal, not necessarily an
+attempt to use the running compiler as its own template.
 
 The library interfaces return `CompileResult`, with `executable` bytes,
 `runtime_version`, `runtime_revision` and `diagnostics`:

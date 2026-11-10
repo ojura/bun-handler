@@ -23,10 +23,44 @@ from test_graph_flags_278 import add_records
 from test_bun_windows import build_bun_pe
 
 
+def _compiler_template(data):
+    """Put an unexecuted synthetic graph in Bun's replaceable ELF layout."""
+    image = h.BunImage(data)
+    old = image.bun_section
+    payload = data[old['foff']:old['foff'] + old['size']]
+    bun_offset = 4096
+    load_end = (bun_offset + len(payload) + 4095) // 4096 * 4096
+    names = b'\0.bun\0.shstrtab\0.text\0'
+    shoff = (load_end + len(names) + 7) // 8 * 8
+    output = bytearray(shoff + 4 * 64)
+    output[:128] = data[:128]
+    output[128:144] = b'synthetic text!!'
+    output[bun_offset:bun_offset + len(payload)] = payload
+    output[load_end:load_end + len(names)] = names
+    struct.pack_into('<Q', output, 40, shoff)
+    struct.pack_into('<H', output, 60, 4)
+    struct.pack_into('<Q', output, image.elf.e_phoff + 32, load_end)
+    struct.pack_into('<Q', output, image.elf.e_phoff + 40, load_end)
+    for index, name, flags, address, offset, size, alignment in (
+        (1, '.bun', 3, 0x400000 + bun_offset, bun_offset, len(payload), 16),
+        (2, '.shstrtab', 0, 0, load_end, len(names), 1),
+        (3, '.text', h.ELF_SHF_ALLOC, 0x400080, 128, 16, 16),
+    ):
+        header = shoff + index * 64
+        struct.pack_into('<IIQQQQIIQQ', output, header, names.index(name.encode() + b'\0'),
+                         3 if name == '.shstrtab' else 1, flags, address, offset, size,
+                         0, 0, alignment, 0)
+    return bytes(output)
+
+
 def image_data(source=b'console.log("source");', bytecode=b'cached-code', *, fmt=1, flags=15,
-               compile_argv=b''):
-    return build_bun_elf([_module('/$bunfs/root/claude', source, bytecode=bytecode,
-                                 module_format=fmt)], flags=flags, compile_argv=compile_argv)
+               compile_argv=b'', runtime_options=None, modules=None):
+    modules = modules if modules is not None else [
+        _module('/$bunfs/root/claude', source, bytecode=bytecode, module_format=fmt)]
+    data = build_bun_elf(modules, flags=flags, compile_argv=compile_argv)
+    if runtime_options is not None:
+        data, _ = add_records(data, prelink=False, options=runtime_options)
+    return _compiler_template(data)
 
 
 class EmbeddedCompilerTests(unittest.TestCase):
@@ -102,8 +136,8 @@ class EmbeddedCompilerTests(unittest.TestCase):
 
     def test_jit_policy_is_preserved(self):
         raw = struct.pack('<If', 2, 8.0)
-        self.runtime, _ = add_records(self.runtime, prelink=False, options=raw)
-        self.output, _ = add_records(self.output, prelink=False, options=raw)
+        self.runtime = image_data(runtime_options=raw)
+        self.output = image_data(b'console.log("target");', b'fresh-code!', runtime_options=raw)
         self.compile()
         self.assertEqual(self.calls[0][2]['options']['compile']['jitPolicy'], 8.0)
 
@@ -217,7 +251,7 @@ class EmbeddedCompilerTests(unittest.TestCase):
 
     def test_output_without_bytecode_is_refused(self):
         self.output = h.repack_with_js(self.runtime, b'console.log("target");')
-        with self.assertRaisesRegex(c.EmbeddedCompileError, 'does not contain JavaScript bytecode'):
+        with self.assertRaisesRegex(c.EmbeddedCompileError, r'did not generate bytecode for: /\$bunfs/root/claude'):
             self.compile()
 
     def test_changed_runtime_autoload_options_are_refused(self):
@@ -226,8 +260,9 @@ class EmbeddedCompilerTests(unittest.TestCase):
             self.compile()
 
     def test_changed_runtime_option_bytes_are_refused(self):
-        self.runtime, _ = add_records(self.runtime, prelink=False, options=struct.pack('<If', 2, 8.0))
-        self.output, _ = add_records(self.output, prelink=False, options=struct.pack('<If', 2, 4.0))
+        self.runtime = image_data(runtime_options=struct.pack('<If', 2, 8.0))
+        self.output = image_data(b'console.log("target");', b'fresh-code!',
+                                 runtime_options=struct.pack('<If', 2, 4.0))
         with self.assertRaisesRegex(c.EmbeddedCompileError, 'runtime-option bytes'):
             self.compile()
 
@@ -372,6 +407,95 @@ class EmbeddedCompilerTests(unittest.TestCase):
         with mock.patch.object(c.os, 'uname', return_value=SimpleNamespace(machine='aarch64')):
             with self.assertRaisesRegex(c.EmbeddedCompileError, 'Linux x64'):
                 c.compile_with_embedded_runtime(self.runtime, self.options)
+
+    def test_every_javascript_module_requires_bytecode(self):
+        self.output = image_data(modules=[
+            _module('/$bunfs/root/claude', b'export {};', bytecode=b'cache', module_format=1),
+            _module('/$bunfs/root/helper.js', b'export {};', module_format=1),
+        ])
+        with self.assertRaises(c.EmbeddedCompileError) as caught:
+            self.compile()
+        self.assertIn('/$bunfs/root/helper.js', str(caught.exception))
+        self.assertIn('build diagnostic: example warning', str(caught.exception))
+
+    def test_project_compile_keeps_explicit_defines(self):
+        self.options['define'] = {'process.env.NODE_ENV': '"requested"', 'process.browser': 'true'}
+        self.compile()
+        self.assertEqual(self.calls[0][2]['options']['define'], self.options['define'])
+
+    def test_unaligned_repacked_template_is_refused_before_compilation(self):
+        changed = h.repack_with_js(self.runtime, b'console.log("source"); // length-changing edit')
+        with mock.patch.object(c, '_run_bootstrap') as runner:
+            with self.assertRaises(c.EmbeddedCompileError) as caught:
+                c.compile_with_embedded_runtime(changed, self.options)
+        self.assertIn('page-rounded .bun end', str(caught.exception))
+        self.assertIn('original', str(caught.exception))
+        self.assertIn('--source edited.js', str(caught.exception))
+        runner.assert_not_called()
+
+    def test_page_sized_source_growth_remains_a_template(self):
+        changed = h.repack_with_js(self.runtime, b'console.log("source");' + b' ' * 4096)
+        c._validate_template_layout(h.BunImage(changed))
+
+    def test_template_wrapper_and_start_checks(self):
+        for field, value, message in (
+            ('section_header_size', 4, 'eight-byte length'),
+            ('vaddr', 0x401080, 'start on a 4096-byte page'),
+        ):
+            image = h.BunImage(self.runtime)
+            segment = image.elf.segments[0]
+            if field == 'section_header_size':
+                image.section_header_size = value
+            else:
+                image.bun_section[field] = value
+            with self.subTest(field=field), \
+                    mock.patch.object(h, '_validate_elf_patch_layout', return_value=segment):
+                with self.assertRaisesRegex(c.EmbeddedCompileError, message):
+                    c._validate_template_layout(image)
+
+    def test_template_must_follow_the_linked_sections(self):
+        image = h.BunImage(self.runtime)
+        image.elf.sections[3]['vaddr'] -= 4096
+        with self.assertRaisesRegex(c.EmbeddedCompileError, 'first page boundary after'):
+            c._validate_template_layout(image)
+
+    def test_bun_template_error_has_actionable_context(self):
+        runner = self.runner
+        def fail(*args):
+            runner(*args)
+            Path(args[1]['BUN_HANDLER_BUILD_REPORT']).write_text(json.dumps({
+                'success': False, 'diagnostics': ['BunSectionAlreadyWritten']}))
+            return 1
+        with mock.patch.object(c, '_run_bootstrap', side_effect=fail):
+            with self.assertRaises(c.EmbeddedCompileError) as caught:
+                c.compile_with_embedded_runtime(self.runtime, self.options)
+        self.assertIn('rejected the template layout', str(caught.exception))
+        self.assertIn('--source edited.js', str(caught.exception))
+        self.assertNotIn('running executable', str(caught.exception))
+
+    def test_cli_labels_diagnostics_before_its_success_line(self):
+        import recompile_graph
+        result = c.CompileResult(self.output, 'fixture', 'fixture', ('example diagnostic',))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime, config = root / 'runtime', root / 'build.json'
+            runtime.write_bytes(self.runtime)
+            config.write_text(json.dumps(self.options))
+            for command in ('compile', 'recompile'):
+                args = [command, str(runtime)]
+                if command == 'compile':
+                    args.append(str(config))
+                args.append(str(root / command))
+                output = io.StringIO()
+                with self.subTest(command=command), \
+                        mock.patch.object(c, 'compile_with_embedded_runtime', return_value=result), \
+                        mock.patch.object(recompile_graph, 'recompile_with_embedded_runtime', return_value=result), \
+                        contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                    self.assertEqual(h.main(args), 0)
+                lines = output.getvalue().splitlines()
+                self.assertEqual(lines[0], 'build diagnostic: example diagnostic')
+                self.assertTrue(lines[1].startswith('wrote '), lines)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -158,6 +158,47 @@ def _build_options(options, image, runtime_path, output_path):
     return result
 
 
+_TEMPLATE_HELP = ('Use an original, unmodified executable as the runtime. For graph edits, '
+                  'extract the edited source and run recompile on the original with --source edited.js.')
+
+
+def _validate_template_layout(image):
+    """Check the replaceable-payload layout used by Bun's Linux x64 writer.
+
+    Public source: oven-sh/bun commit 38acc2018d047cc7bcd0b5cfd2869bee169d7f5f,
+    src/exe_format/elf.rs:454-514 and :575-579. The exact private revisions inside
+    Claude are unavailable; the observed template refusals agree with these
+    conditions. This does not change the normal source repacker's accepted ELF
+    layouts, which are broader than the compiler template's layouts.
+    """
+    section, elf = image.bun_section, image.elf
+    try:
+        segment = h._validate_elf_patch_layout(elf, section, for_resize=True)
+    except h.BunFormatError as error:
+        raise EmbeddedCompileError('unsupported compiler template: ' + str(error) + '. ' + _TEMPLATE_HELP) from error
+    page_size = 4096  # Bun uses 4 KiB for the x64 ELF architecture accepted here.
+    linked_end = max((s['vaddr'] + s['size'] for s in elf.sections
+                      if s['index'] != section['index'] and s['flags'] & h.ELF_SHF_ALLOC
+                      and not (s['type'] == h.ELF_SHT_NOBITS and s['flags'] & h.ELF_SHF_TLS)), default=0)
+    rounded_size = (section['size'] + page_size - 1) // page_size * page_size
+    segment_end = segment['vaddr'] + segment['memsz']
+    highest_end = max(s['vaddr'] + s['memsz'] for s in elf.segments if s['type'] == h.ELF_PT_LOAD)
+    checks = (
+        (image.section_header_size == 8 and
+         struct.unpack_from('<Q', image.data, section['foff'])[0] == section['size'] - 8,
+         '.bun must contain an eight-byte length followed by exactly that many bytes'),
+        (section['vaddr'] % page_size == 0, '.bun must start on a 4096-byte page boundary'),
+        (0 <= section['vaddr'] - linked_end < page_size,
+         '.bun must start at the first page boundary after the linked sections'),
+        (segment_end == highest_end, 'the LOAD containing .bun must be the highest mapping'),
+        (section['vaddr'] + rounded_size == segment_end,
+         f'the page-rounded .bun end must equal its LOAD end (0x{segment_end:x})'),
+    )
+    for valid, reason in checks:
+        if not valid:
+            raise EmbeddedCompileError('unsupported compiler template: ' + reason + '. ' + _TEMPLATE_HELP)
+
+
 def _environment(work):
     """Give the compiler temporary state rather than the caller's Claude settings."""
     directories = {}
@@ -218,6 +259,9 @@ def compile_with_embedded_runtime(runtime_data, options, *, working_directory=No
     It does not rebuild the input application unless options names that source
     project, and it does not execute the resulting application. Unsupported
     binaries, compiler failures and invalid output raise EmbeddedCompileError.
+    Every output JavaScript module must have bytecode. Bun applies its project
+    build defaults, including NODE_ENV substitution unless the caller's define
+    options preserve that read; free __dirname/__filename can embed project paths.
     Invalid Python argument types/values and filesystem errors use their standard
     TypeError, ValueError and OSError exceptions.
     """
@@ -253,6 +297,8 @@ def _compile_runtime(runtime_data, options, working_directory, timeout,
         if image.elf is None:
             raise EmbeddedCompileError('embedded compilation requires a Linux ELF runtime')
         entrypoint = image.entrypoint_module()
+        image.source_modules()
+        _validate_template_layout(image)
     except (h.BunFormatError, NotImplementedError) as error:
         raise EmbeddedCompileError(str(error)) from error
     directory = Path(working_directory or os.getcwd()).resolve()
@@ -266,8 +312,8 @@ def _compile_runtime(runtime_data, options, working_directory, timeout,
         output_dir.mkdir()
         executable = output_dir / entry_name
         build_options = _build_options(options, image, runtime, executable)
-        # Bun's ELF writer rejects its running executable as the template.
-        # Keep the compiler process and the output template in separate files.
+        # Use the unchanged input as the output template. Replacing the
+        # bootstrap entry can change its ELF layout, which Bun's writer rejects.
         h._write_new_executable(runtime, data)
         source = _BOOTSTRAP
         if entrypoint['module_format'] == 2:
@@ -300,7 +346,10 @@ def _compile_runtime(runtime_data, options, working_directory, timeout,
         if not isinstance(diagnostics, list) or any(not isinstance(d, str) for d in diagnostics):
             raise EmbeddedCompileError('compiler diagnostics must be a list of strings')
         if code != 0 or report.get('success') is not True:
-            raise EmbeddedCompileError(f'compiler exit {code}: ' + '\n'.join(diagnostics) + '\n' + stderr)
+            message = f'compiler exit {code}: ' + '\n'.join(diagnostics) + '\n' + stderr
+            if 'BunSectionAlreadyWritten' in message:
+                message += '\nThe embedded ELF writer rejected the template layout. ' + _TEMPLATE_HELP
+            raise EmbeddedCompileError(message)
         if not executable.is_file():
             raise EmbeddedCompileError('compiler reported success without an executable')
         built = executable.read_bytes()
@@ -308,8 +357,11 @@ def _compile_runtime(runtime_data, options, working_directory, timeout,
             result = h.BunImage(built)
             h._verify_reference_container(result, image)
             modules = result.source_modules()
-            if not any(m['bytecode'][1] for m in modules):
-                raise EmbeddedCompileError('compiled output does not contain JavaScript bytecode')
+            missing_bytecode = [m['name_str'] for m in modules if not m['bytecode'][1]]
+            if missing_bytecode:
+                messages = ''.join('\nbuild diagnostic: ' + diagnostic for diagnostic in diagnostics)
+                raise EmbeddedCompileError('compiler did not generate bytecode for: ' +
+                                           ', '.join(missing_bytecode) + messages)
             if (result.flags & h.BUN_AUTOLOAD_FLAGS) != (image.flags & h.BUN_AUTOLOAD_FLAGS):
                 raise EmbeddedCompileError('compiler changed runtime autoload settings')
             if result.runtime_options_bytes != image.runtime_options_bytes:

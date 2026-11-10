@@ -61,6 +61,7 @@ ELF_PT_LOAD = 1
 ELF_SHT_NOBITS = 8
 ELF_SHF_WRITE = 0x1
 ELF_SHF_ALLOC = 0x2
+ELF_SHF_TLS = 0x400
 ELF_PF_WRITE = 0x2
 ELF_EM_X86_64 = 0x3E
 
@@ -3079,10 +3080,10 @@ def main(argv):
         except (OSError, ValueError, EmbeddedCompileError) as exc:
             print(f"compile failed: {exc}", file=sys.stderr)
             return 1
-        print(f"wrote {argv[3]} ({len(result.executable)} bytes), compiled with "
-              f"Bun {result.runtime_version} ({result.runtime_revision})")
         for diagnostic in result.diagnostics:
-            print(diagnostic, file=sys.stderr)
+            print('build diagnostic: ' + diagnostic, file=sys.stderr, flush=True)
+        print(f"wrote {argv[3]} ({len(result.executable)} bytes), compiled with "
+              f"Bun {result.runtime_version} ({result.runtime_revision})", flush=True)
         return 0
     if cmd == "recompile":
         if len(argv) not in (3, 5) or (len(argv) == 5 and argv[3] != "--source"):
@@ -3105,10 +3106,10 @@ def main(argv):
         except (OSError, ValueError, EmbeddedCompileError) as exc:
             print(f"recompile failed: {exc}", file=sys.stderr)
             return 1
-        print(f"wrote {argv[2]} ({len(result.executable)} bytes), rebuilt with "
-              f"Bun {result.runtime_version} ({result.runtime_revision})")
         for diagnostic in result.diagnostics:
-            print(diagnostic, file=sys.stderr)
+            print('build diagnostic: ' + diagnostic, file=sys.stderr, flush=True)
+        print(f"wrote {argv[2]} ({len(result.executable)} bytes), rebuilt with "
+              f"Bun {result.runtime_version} ({result.runtime_revision})", flush=True)
         return 0
     if cmd == "selftest":
         try:

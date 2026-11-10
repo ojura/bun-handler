@@ -247,5 +247,45 @@ class RecompileGraphTests(unittest.TestCase):
             with self.assertRaisesRegex(EmbeddedCompileError, 'ESM module into a resource'):
                 r._validate_resources(image, expected)
 
+    def test_graph_options_preserve_runtime_environment_reads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options, _, _, _, _ = self.materialize(directory)
+        self.assertEqual(options['define'], {
+            'process.env.NODE_ENV': 'process.env.NODE_ENV', 'process.browser': 'process.browser'})
+
+    def test_common_leading_comments_become_the_build_banner(self):
+        header = b'// @bun @bytecode\n// Copyright fixture\n\n// Version: 1.2.3\n'
+        data = build_bun_elf([
+            _module('/$bunfs/root/cli', header + b'// cli.js\nexport {};', module_format=1),
+            _module('/$bunfs/root/helper.js', header + b'// helper.js\nexport {};', module_format=1),
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            options, _, expected, _, _ = self.materialize(directory, h.BunImage(data))
+        self.assertEqual(options['banner'], '// Copyright fixture\n// Version: 1.2.3\n')
+        self.assertEqual(expected['/$bunfs/root/cli']['banner'],
+                         ['// Copyright fixture', '// Version: 1.2.3'])
+        r._validate_resources(h.BunImage(data), expected)
+        changed = data.replace(b'// Version: 1.2.3', b'// Version: 9.9.9', 1)
+        with self.assertRaisesRegex(EmbeddedCompileError, 'shared leading comments in'):
+            r._validate_resources(h.BunImage(changed), expected)
+
+    def test_different_module_comments_are_not_copied_to_every_module(self):
+        data = build_bun_elf([
+            _module('/$bunfs/root/cli', b'// entry only\nexport {};', module_format=1),
+            _module('/$bunfs/root/helper.js', b'// helper only\nexport {};', module_format=1),
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            options, _, _, _, _ = self.materialize(directory, h.BunImage(data))
+        self.assertNotIn('banner', options)
+
+    def test_leading_comment_parser_keeps_complete_comments_only(self):
+        self.assertEqual(r._leading_comments(b'// @bun @bytecode\n /* license */\n// version\ncode(); // later'),
+                         ['/* license */', '// version'])
+        self.assertEqual(r._leading_comments(b' \n// @bun @bytecode\n// license\ncode();'), ['// license'])
+        self.assertEqual(r._leading_comments(b'// final line'), ['// final line'])
+        self.assertEqual(r._leading_comments(b'/* unterminated'), [])
+        self.assertEqual(r._leading_comments(b'code(); /* later */'), [])
+
+
 if __name__ == '__main__':
     unittest.main()
