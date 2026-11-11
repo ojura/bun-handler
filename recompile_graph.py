@@ -213,7 +213,7 @@ def _materialize(image, directory, original_sources=None):
 
 
 def _validate_shared_comments(image, module, banner):
-    """Check presence and multiplicity in the owned leading-comment region."""
+    """Check presence and multiplicity in the leading-comment region."""
     name = module['name_str']
     leading = _leading_comments(image.read_source(module))
     if leading[:len(banner)] != banner:

@@ -1,5 +1,8 @@
 """Exercise compiler process groups with owned shell fixtures, not Bun binaries."""
+import contextlib
 import errno
+import io
+import json
 import os
 from pathlib import Path
 import signal
@@ -7,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import unittest
 from unittest import mock
 
@@ -26,6 +30,42 @@ def wait_dead(pid, seconds=1):
     while alive(pid) and time.monotonic() < deadline:
         time.sleep(0.01)
     return not alive(pid)
+
+
+def process_details(pid):
+    """Read process state and group information for a failure report."""
+    details = {'pid': pid, 'observed_at_monotonic': time.monotonic()}
+    for name in ('stat', 'status'):
+        try:
+            details[name] = Path(f'/proc/{pid}/{name}').read_text(errors='replace')
+        except OSError as error:
+            details[name + '_read_error'] = f'{type(error).__name__}: {error}'
+    if 'stat' in details:
+        raw = details['stat']
+        try:
+            end = raw.rindex(')')
+            _, command = raw[:end].split('(', 1)
+            fields = raw[end + 1:].split()
+            details.update(command=command, state=fields[0], parent_pid=int(fields[1]),
+                           process_group=int(fields[2]), session=int(fields[3]),
+                           starttime_ticks=int(fields[19]))
+        except (ValueError, IndexError) as error:
+            details['stat_parse_error'] = f'{type(error).__name__}: {error}'
+    return details
+
+
+def timeout_diagnostics(root, child):
+    details = {'observation_phase': 'after failed wait_dead, before cleanup',
+               'child': process_details(child)}
+    try:
+        expected_group = int((root / 'group.pid').read_text())
+    except (OSError, ValueError) as error:
+        details['expected_group_read_error'] = f'{type(error).__name__}: {error}'
+    else:
+        details['expected_group'] = expected_group
+        if expected_group > 1:
+            details['group_leader'] = process_details(expected_group)
+    return 'Compiler timeout process diagnostics:\n' + json.dumps(details, indent=2, sort_keys=True)
 
 
 def fixture(root, wait):
@@ -74,6 +114,106 @@ class ProcessStateTests(unittest.TestCase):
                 self.assertIs(caught.exception, error)
 
 
+class ProcessDiagnosticTests(unittest.TestCase):
+    @staticmethod
+    def stat_text(pid, group=777):
+        fields = ['D', '1', str(group), '444'] + ['0'] * 15 + ['9876']
+        return f'{pid} (sleep ) fixture) ' + ' '.join(fields) + '\n'
+
+    def test_process_state_and_group_are_parsed_and_raw_data_is_retained(self):
+        raw = self.stat_text(555)
+        status = 'State:\tD (disk sleep)\nTracerPid:\t17\nSigPnd:\t0000000000000100\n'
+        def read(file, **kwargs):
+            return raw if file.name == 'stat' else status
+        with mock.patch.object(Path, 'read_text', autospec=True, side_effect=read):
+            details = process_details(555)
+        self.assertEqual(details['state'], 'D')
+        self.assertEqual(details['process_group'], 777)
+        self.assertEqual(details['parent_pid'], 1)
+        self.assertEqual(details['session'], 444)
+        self.assertEqual(details['starttime_ticks'], 9876)
+        self.assertEqual(details['command'], 'sleep ) fixture')
+        self.assertEqual(details['stat'], raw)
+        self.assertEqual(details['status'], status)
+
+    def test_diagnostic_read_and_parse_errors_are_recorded(self):
+        for error in (FileNotFoundError(errno.ENOENT, 'gone'),
+                      ProcessLookupError(errno.ESRCH, 'gone'),
+                      PermissionError(errno.EACCES, 'denied'), OSError(errno.EIO, 'read failed')):
+            with self.subTest(error=error), mock.patch.object(Path, 'read_text', side_effect=error):
+                details = process_details(555)
+            self.assertIn(type(error).__name__, details['stat_read_error'])
+            self.assertIn(type(error).__name__, details['status_read_error'])
+        with mock.patch.object(Path, 'read_text', return_value='malformed stat'):
+            details = process_details(555)
+        self.assertEqual(details['stat'], 'malformed stat')
+        self.assertIn('ValueError', details['stat_parse_error'])
+
+    def test_missing_expected_group_is_reported(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch(__name__ + '.process_details', return_value={'pid': 555, 'state': 'D'}) as observe:
+            report = timeout_diagnostics(Path(temporary), 555)
+        details = json.loads(report.split('\n', 1)[1])
+        self.assertIn('FileNotFoundError', details['expected_group_read_error'])
+        self.assertEqual(details['child']['state'], 'D')
+        observe.assert_called_once_with(555)
+
+    def run_timeout_case(self, dead):
+        events = []
+        original_read = Path.read_text
+        def setup(root, wait):
+            self.assertTrue(wait)
+            (root / 'group.pid').write_text('444')
+            (root / 'child.pid').write_text('555')
+            return root / 'compiler', {}
+        def read(file, **kwargs):
+            if file.parent in (Path('/proc/555'), Path('/proc/444')):
+                events.append('observe-' + file.parent.name + '-' + file.name)
+                if file.parent.name == '444':
+                    raise ProcessLookupError(errno.ESRCH, 'group leader exited')
+                return self.stat_text(555) if file.name == 'stat' else 'State:\tD (disk sleep)\n'
+            return original_read(file, **kwargs)
+        output = io.StringIO()
+        case = CompilerProcessTests('test_timeout_kills_the_actual_process_group')
+        with mock.patch(__name__ + '.fixture', side_effect=setup), \
+                mock.patch.object(compiler, '_run_bootstrap', side_effect=compiler.EmbeddedCompileError('exceeded')) as run, \
+                mock.patch(__name__ + '.wait_dead', return_value=dead) as wait, \
+                mock.patch(__name__ + '.cleanup', side_effect=lambda root: events.append('cleanup')), \
+                mock.patch.object(time, 'monotonic', return_value=0), \
+                mock.patch.object(Path, 'read_text', autospec=True, side_effect=read), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            if dead:
+                case.test_timeout_kills_the_actual_process_group()
+                failure = None
+            else:
+                with self.assertRaises(AssertionError) as caught:
+                    case.test_timeout_kills_the_actual_process_group()
+                failure = caught.exception
+        wait.assert_called_once_with(555)
+        self.assertEqual(run.call_args.args[-1], 1)
+        self.assertEqual(output.getvalue(), '')
+        return failure, events
+
+    def test_timeout_failure_records_observations_before_cleanup(self):
+        failure, events = self.run_timeout_case(False)
+        self.assertEqual(events, ['observe-555-stat', 'observe-555-status',
+                                  'observe-444-stat', 'observe-444-status', 'cleanup'])
+        self.assertIn('compiler child 555 survived its timeout', str(failure))
+        self.assertEqual(len(failure.__notes__), 1)
+        self.assertIn(failure.__notes__[0], ''.join(traceback.format_exception(failure)))
+        details = json.loads(failure.__notes__[0].split('\n', 1)[1])
+        self.assertEqual(details['expected_group'], 444)
+        self.assertEqual(details['child']['state'], 'D')
+        self.assertEqual(details['child']['process_group'], 777)
+        self.assertIn('ProcessLookupError', details['group_leader']['stat_read_error'])
+        self.assertEqual(details['observation_phase'], 'after failed wait_dead, before cleanup')
+
+    def test_success_does_not_collect_or_emit_diagnostics(self):
+        failure, events = self.run_timeout_case(True)
+        self.assertIsNone(failure)
+        self.assertEqual(events, ['cleanup'])
+
+
 @unittest.skipUnless(sys.platform == 'linux', 'process-group checks use Linux /proc')
 class CompilerProcessTests(unittest.TestCase):
     def test_timeout_kills_the_actual_process_group(self):
@@ -86,7 +226,11 @@ class CompilerProcessTests(unittest.TestCase):
                     compiler._run_bootstrap(script, env, root / 'out', root / 'err', 1)
                 self.assertLess(time.monotonic() - started, 3)
                 child = int((root / 'child.pid').read_text())
-                self.assertTrue(wait_dead(child), f'compiler child {child} survived its timeout')
+                try:
+                    self.assertTrue(wait_dead(child), f'compiler child {child} survived its timeout')
+                except AssertionError as error:
+                    error.add_note(timeout_diagnostics(root, child))
+                    raise
             finally:
                 cleanup(root)
 
