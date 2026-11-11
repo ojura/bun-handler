@@ -162,20 +162,31 @@ _TEMPLATE_HELP = ('Use an original, unmodified executable as the runtime. For gr
                   'extract the edited source and run recompile on the original with --source edited.js.')
 
 
+def _template_error(reason, details):
+    return EmbeddedCompileError('unsupported compiler template: ' + reason + '. ' +
+                                _TEMPLATE_HELP + '\nLayout: ' + details)
+
+
 def _validate_template_layout(image):
     """Check the replaceable-payload layout used by Bun's Linux x64 writer.
 
     Public source: oven-sh/bun commit 38acc2018d047cc7bcd0b5cfd2869bee169d7f5f,
-    src/exe_format/elf.rs:454-514 and :575-579. The exact private revisions inside
-    Claude are unavailable; the observed template refusals agree with these
-    conditions. This does not change the normal source repacker's accepted ELF
-    layouts, which are broader than the compiler template's layouts.
+    src/exe_format/elf.rs:214-514, :563-567 and :575-579. The exact private
+    revisions inside Claude are unavailable. Native tests establish the page
+    alignment refusals. Table placement and header-width checks follow the
+    public source and unexecuted synthetic tests. This does not change the
+    normal source repacker's broader accepted ELF layouts.
     """
     section, elf = image.bun_section, image.elf
+    # The public writer steps through native ELF64 structs, not e_*entsize.
+    if elf.e_phentsize != 56 or elf.e_shentsize != 64:
+        raise _template_error('the executable uses header sizes this Bun writer does not support',
+                              f'program headers are {elf.e_phentsize} bytes, expected 56; '
+                              f'section headers are {elf.e_shentsize} bytes, expected 64')
     try:
         segment = h._validate_elf_patch_layout(elf, section, for_resize=True)
     except h.BunFormatError as error:
-        raise EmbeddedCompileError('unsupported compiler template: ' + str(error) + '. ' + _TEMPLATE_HELP) from error
+        raise _template_error('the embedded payload cannot be replaced in this ELF layout', str(error)) from error
     page_size = 4096  # Bun uses 4 KiB for the x64 ELF architecture accepted here.
     linked_end = max((s['vaddr'] + s['size'] for s in elf.sections
                       if s['index'] != section['index'] and s['flags'] & h.ELF_SHF_ALLOC
@@ -183,20 +194,33 @@ def _validate_template_layout(image):
     rounded_size = (section['size'] + page_size - 1) // page_size * page_size
     segment_end = segment['vaddr'] + segment['memsz']
     highest_end = max(s['vaddr'] + s['memsz'] for s in elf.segments if s['type'] == h.ELF_PT_LOAD)
+    file_end = segment['foff'] + segment['filesz']
     checks = (
+        # Elf64 already checks the table's end against the file size.
+        # Bun moves this entire table with the tail after the writable LOAD.
+        (elf.e_shoff >= file_end,
+         'the section-header table starts before the file tail that Bun needs to move',
+         f'section table offset=0x{elf.e_shoff:x}; containing LOAD file end=0x{file_end:x}'),
         (image.section_header_size == 8 and
          struct.unpack_from('<Q', image.data, section['foff'])[0] == section['size'] - 8,
-         '.bun must contain an eight-byte length followed by exactly that many bytes'),
-        (section['vaddr'] % page_size == 0, '.bun must start on a 4096-byte page boundary'),
+         'the embedded payload does not have the length header this Bun writer expects',
+         'expected an eight-byte length followed by exactly that many bytes'),
+        (section['vaddr'] % page_size == 0,
+         'the embedded payload does not start at a memory-page boundary',
+         f'.bun virtual start=0x{section["vaddr"]:x}; page size={page_size}'),
         (0 <= section['vaddr'] - linked_end < page_size,
-         '.bun must start at the first page boundary after the linked sections'),
-        (segment_end == highest_end, 'the LOAD containing .bun must be the highest mapping'),
+         'the embedded payload is not placed immediately after the linked sections',
+         f'.bun virtual start=0x{section["vaddr"]:x}; linked-section end=0x{linked_end:x}'),
+        (segment_end == highest_end,
+         'another loadable segment extends beyond the embedded payload segment',
+         f'containing LOAD end=0x{segment_end:x}; highest LOAD end=0x{highest_end:x}'),
         (section['vaddr'] + rounded_size == segment_end,
-         f'the page-rounded .bun end must equal its LOAD end (0x{segment_end:x})'),
+         "the payload's final page does not end where its memory segment ends",
+         f'payload page end=0x{section["vaddr"] + rounded_size:x}; containing LOAD end=0x{segment_end:x}'),
     )
-    for valid, reason in checks:
+    for valid, reason, details in checks:
         if not valid:
-            raise EmbeddedCompileError('unsupported compiler template: ' + reason + '. ' + _TEMPLATE_HELP)
+            raise _template_error(reason, details)
 
 
 def _environment(work):
@@ -348,7 +372,8 @@ def _compile_runtime(runtime_data, options, working_directory, timeout,
         if code != 0 or report.get('success') is not True:
             message = f'compiler exit {code}: ' + '\n'.join(diagnostics) + '\n' + stderr
             if 'BunSectionAlreadyWritten' in message:
-                message += '\nThe embedded ELF writer rejected the template layout. ' + _TEMPLATE_HELP
+                message = ('The embedded ELF writer rejected the template layout. ' + _TEMPLATE_HELP +
+                           '\nCompiler report: ' + message)
             raise EmbeddedCompileError(message)
         if not executable.is_file():
             raise EmbeddedCompileError('compiler reported success without an executable')

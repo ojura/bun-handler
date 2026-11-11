@@ -7,6 +7,8 @@ using a local fake API, then rebuild an edited version string. The installed
 application and remote model services are not used.
 """
 import collections
+import contextlib
+import io
 import json
 import errno
 import fcntl
@@ -29,7 +31,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bun_handler as h
 from embedded_compiler import _environment, compile_with_embedded_runtime, EmbeddedCompileError
-from recompile_graph import recompile_with_embedded_runtime
+from recompile_graph import _leading_comments, recompile_with_embedded_runtime
 
 
 class FakeAPI(BaseHTTPRequestHandler):
@@ -200,22 +202,37 @@ def hooks_worker(executable, home, failure_marker=None):
 
 
 def check_recompile_options(runtime):
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            observed_name_change = _check_recompile_options(runtime)
+    finally:
+        text = output.getvalue()
+        print(text, end='', flush=True)
+    records = [json.loads(line) for line in text.splitlines() if line.startswith('{')]
+    reports = [record for record in records if record.get('case') == 'nested-function-name-change']
+    assert reports == [observed_name_change], ('missing or incorrect nested-name report', reports)
+
+
+def _check_recompile_options(runtime):
     with tempfile.TemporaryDirectory(prefix='bun-recompile-options-') as temporary:
         root = Path(temporary)
-        banner = '// Copyright compiler validation\n// Version: fixture\n'
-        (root / 'seed.js').write_text('console.log("seed");')
-        (root / 'helper.js').write_text('export const untouched=42;')
+        shared_license = '/*! Shared copyright fixture */'
+        banner = shared_license + '\n// Version: fixture\n'
+        (root / 'data.txt').write_text('resource fixture')
+        (root / 'seed.js').write_text('import text from "./data.txt" with {type:"text"}; console.log(text);')
+        (root / 'helper.js').write_text('/*! Helper license */\nexport const untouched=42;')
         options = {'entrypoints': ['./seed.js', './helper.js'], 'root': '.',
                    'splitting': True, 'banner': banner}
         original = compile_with_embedded_runtime(runtime, options, working_directory=root)
         image = h.BunImage(original.executable)
         entry = image.entrypoint_module()
-        source = ('// @bun @bytecode\n' + banner +
-                  'Object.defineProperty(process,"browser",{value:true,configurable:true});'
-                  'function probe(){function collision(){return 3}return collision;}'
-                  'console.log(JSON.stringify({environment:process.env.NODE_ENV,'
-                  'browser:process.browser,unbound:typeof collision,'
-                  'name:probe().name,value:probe()()}));').encode()
+        program = ('Object.defineProperty(process,"browser",{value:true,configurable:true});'
+                   'function probe(){function collision(){return 3}return collision;}'
+                   'console.log(JSON.stringify({environment:process.env.NODE_ENV,'
+                   'browser:process.browser,unbound:typeof collision,'
+                   'name:probe().name,value:probe()()}));')
+        source = ('// @bun @bytecode\n' + banner + '/*! Entry license */\n' + program).encode()
         source_only = h.repack_module_sources(original.executable,
             [(entry['index'], entry['name_bytes'], source)], expected_sha256=None)
         modified = h.extract_js(source_only)
@@ -236,15 +253,38 @@ def check_recompile_options(runtime):
                {k: v for k, v in new.items() if k != 'name'}, (old, new)
         assert new['environment'] == 'production' and new['browser'] is True
         print(json.dumps({'case': 'runtime-environment-reads', 'matched': True}), flush=True)
-        print(json.dumps({'case': 'nested-function-name-change', 'module': entry['name_str'],
-                          'before': old['name'], 'after': new['name'],
-                          'effect': 'function name and stack text can change'}), flush=True)
-        output = h.BunImage(rebuilt.executable)
-        for module in output.source_modules():
-            assert module['bytecode'][1], module['name_str']
-            assert output.read_source(module).startswith(('// @bun @bytecode\n' + banner).encode()), module['name_str']
-        print(json.dumps({'case': 'shared-banner', 'modules': len(output.source_modules()),
-                          'copyright_and_version_preserved': True}), flush=True)
+        name_change = {'case': 'nested-function-name-change', 'module': entry['name_str'],
+                       'before': old['name'], 'after': new['name'],
+                       'effect': 'function name and stack text can change'}
+        print(json.dumps(name_change), flush=True)
+        def check_banner(result):
+            output = h.BunImage(result.executable)
+            for module in output.source_modules():
+                assert module['bytecode'][1], module['name_str']
+                text = output.read_source(module)
+                assert text.startswith(('// @bun @bytecode\n' + banner).encode()), module['name_str']
+                comments = _leading_comments(text)
+                assert comments.count(shared_license) == 1, (module['name_str'], comments)
+                if module['index'] == output.entry_point_id:
+                    assert comments.count('/*! Entry license */') == 1, (module['name_str'], comments)
+                elif module['name_str'] == '/$bunfs/root/helper.js':
+                    assert comments.count('/*! Helper license */') == 1, (module['name_str'], comments)
+            assert any(m['name_str'] == '/$bunfs/root/.bun-handler-resources.js'
+                       for m in output.source_modules())
+            return len(output.source_modules())
+        print(json.dumps({'case': 'shared-banner', 'modules': check_banner(rebuilt),
+                          'copyright_and_version_preserved': True,
+                          'shared_legal_comment_count': 1, 'module_licenses_preserved': True,
+                          'resource_helper_checked': True}), flush=True)
+        for label, edited_header in (('missing', ''), ('partial', shared_license + '\n')):
+            changed = h.repack_module_sources(original.executable,
+                [(entry['index'], entry['name_bytes'],
+                  (edited_header + '/*! Entry license */\n' + program).encode())], expected_sha256=None)
+            result = recompile_with_embedded_runtime(original.executable, h.extract_js(changed))
+            count = check_banner(result)
+            print(json.dumps({'case': 'edited-banner-' + label, 'modules': count,
+                              'original_header_restored_once': True}), flush=True)
+            del changed, result
 
         invalid = ('// @bun @bytecode\n' + banner + 'with({}){};').encode()
         bad_source = h.repack_module_sources(original.executable,
@@ -267,9 +307,9 @@ def check_recompile_options(runtime):
                               'error': str(error)}), flush=True)
         else:
             raise AssertionError('expected the non-page-aligned fixture template to be refused')
-        del source_only, rebuilt, output, image
+        del source_only, rebuilt, image
 
-        (root / 'seed.js').write_bytes(source)
+        (root / 'seed.js').write_text(program)
         for label, definitions, expected in (
             ('project-defaults', None, ('development', False)),
             ('project-explicit-defines', {'process.env.NODE_ENV': '"caller-defined"',
@@ -286,6 +326,35 @@ def check_recompile_options(runtime):
             assert stderr == '' and (values['environment'], values['browser']) == expected, values
             print(json.dumps({'case': label, 'values': values}), flush=True)
             executable.unlink()
+        return name_change
+
+
+def check_comment_line_terminators(runtime):
+    with tempfile.TemporaryDirectory(prefix='bun-comment-lines-') as temporary:
+        root = Path(temporary)
+        (root / 'seed.js').write_text('console.log("seed");')
+        original = compile_with_embedded_runtime(runtime, {
+            'entrypoints': ['./seed.js'], 'root': '.', 'banner': '// Copyright fixture\n',
+        }, working_directory=root)
+        image = h.BunImage(original.executable)
+        entry = image.entrypoint_module()
+        for label, terminator in (('LF', '\n'), ('CRLF', '\r\n'), ('CR', '\r'),
+                                  ('LS', '\u2028'), ('PS', '\u2029')):
+            source = ('// @bun @bytecode\n// Copyright fixture' + terminator +
+                      'globalThis.bannerCount=(globalThis.bannerCount||0)+1;\n'
+                      'console.log(globalThis.bannerCount);').encode()
+            source_only = h.repack_module_sources(original.executable,
+                [(entry['index'], entry['name_bytes'], source)], expected_sha256=None)
+            rebuilt = recompile_with_embedded_runtime(original.executable, h.extract_js(source_only))
+            before, after = root / ('before-' + label), root / ('after-' + label)
+            h._write_new_executable(before, source_only)
+            h._write_new_executable(after, rebuilt.executable)
+            old, new = run(before, []), run(after, [])
+            assert old == new == ('1\n', ''), (label, old, new)
+            print(json.dumps({'case': 'comment-terminator-' + label,
+                              'original': old[0].strip(), 'rebuilt': new[0].strip()}), flush=True)
+            before.unlink()
+            after.unlink()
 
 
 def check_module_reflection(runtime):
@@ -472,6 +541,7 @@ def main(binary):
     binary = Path(binary).resolve()
     data = binary.read_bytes()
     check_recompile_options(data)
+    check_comment_line_terminators(data)
     check_module_reflection(data)
     check_singletons_and_cycles(data)
     source = h.extract_js(data)

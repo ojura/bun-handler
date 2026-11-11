@@ -177,7 +177,9 @@ themselves so those expressions remain runtime reads. Unlike project `compile`,
 its build configuration is fixed. Other transformations observed with the tested
 Bun runtimes include:
 
-- Some `process` properties, including `platform` and `arch`, become constants.
+- On these Linux x64 runtimes, `process.platform` and `process.arch` become
+  `"linux"` and `"x64"`, and `typeof process.versions.bun` becomes `"string"`.
+  These substitutions are observable if code redefines those properties at runtime.
 - Because every module is an entrypoint, Bun can replace `import.meta.main` with
   `true` even in modules that the application imports as dependencies.
 - CommonJS expressions such as `typeof require`, free `exports`/`module` and
@@ -185,7 +187,9 @@ Bun runtimes include:
   paths into a temporary build directory that is removed afterward.
 - Top-level `let`/`const` declarations can become `var`, and unused reads before
   lexical initialization can disappear. This changes when a `ReferenceError`
-  occurs. Calls marked `@__PURE__` can be removed even if the call has an effect.
+  occurs. An assignment to a top-level `const` can make Bun refuse compilation,
+  even when the source program would throw only if that assignment were executed.
+- Calls marked `@__PURE__` can be removed even if the call has an effect.
 - Anonymous default exports can receive a generated name instead of `"default"`.
 - Escaping non-ASCII template or regular-expression text can change tagged
   templates' raw values or a regular expression's `.source`.
@@ -196,13 +200,30 @@ as an unedited module. The ordinary source repacker does not use the bundler:
 source. Use that interface when exact source preservation is required instead
 of newly generated persistent bytecode.
 
-Bun normally drops ordinary banner comments. `recompile` passes the complete
-leading comments shared by every input JavaScript module through Bun's `banner`
-option, excluding the bytecode marker that Bun generates itself. This retains
-shared copyright and `// Version:` comments and checks that they remain before
-the output code. Comments specific to one module are still subject to Bun's
-printing rules. Keeping the shared banner does not establish compatibility with
-an external source or catalog extractor.
+Bun normally drops ordinary banner comments. `recompile` derives a canonical
+shared leading-comment prefix from the stored original graph, independently of
+source edits, and passes it through Bun's `banner` option. Bun generates its own
+bytecode marker. An edit may omit all or part of the original shared header;
+the rebuilt module still receives the original copyright/version metadata.
+
+Banner preparation recognizes ECMAScript whitespace and all four line
+terminators. It replaces matching shared comments in each temporary input's
+leading region with whitespace, preserving line terminators and bytes outside
+those spans. This prevents legal comments from being emitted both from the
+source and from the banner. Unrelated edited or module-specific comments remain
+in place, as do same-text comments and strings inside module bodies. An original
+graph without a shared prefix gets neither a banner nor this preparation.
+
+The assembled banner is rescanned to require comments and whitespace only.
+Validation requires the canonical comments once, in their original order, in
+the leading-comment region of every output JavaScript module, including the
+resource helper. It does not count matching text inside bodies. An original
+shared prefix that repeats a comment is refused because it cannot satisfy that
+exact-once requirement. Other comments remain subject to Bun's printing rules.
+
+Rebuilt modules are printed without minification and their text differs from
+the vendor's. A consumer that matches vendor text should read the original
+executable.
 
 ### Supported compiler templates
 
@@ -213,15 +234,20 @@ the build API cannot preserve are reported as errors.
 A runnable executable can still be unsuitable as a compiler template. Bun's
 Linux x64 writer requires a replaceable `.bun` payload: it starts on a 4096-byte
 page boundary immediately after the linked sections, and its page-rounded end
-matches the end of the highest, fully file-backed LOAD segment. A length-changing
-source repack can violate that condition. The compiler checks the template before
+matches the end of the highest, fully file-backed LOAD segment. Program and
+section headers must use the standard ELF64 record sizes, and the section-header
+table must be in the file tail after that segment. A length-changing source
+repack can violate the payload condition. The compiler checks the template before
 building and explains the failed condition. For graph edits, use the original
 executable plus `--source edited.js`, not a length-changing repack as the runtime.
 
 These checks follow the public
-[ELF writer at Bun commit `38acc20`](https://github.com/oven-sh/bun/blob/38acc2018d047cc7bcd0b5cfd2869bee169d7f5f/src/exe_format/elf.rs#L454-L514).
+[ELF writer at Bun commit `38acc20`](https://github.com/oven-sh/bun/blob/38acc2018d047cc7bcd0b5cfd2869bee169d7f5f/src/exe_format/elf.rs#L214-L579).
 The exact private Bun revisions embedded in the tested Claude releases were not
-retrievable; their observed refusals agree with these layout conditions.
+retrievable. The page-alignment refusals were reproduced with those runtimes.
+The extra section-table position and fixed-header-size checks follow the public
+writer and were tested with unexecuted synthetic ELFs. The general reader accepts
+some layouts that this compiler-template check refuses.
 `BunSectionAlreadyWritten` reports a template-layout refusal, not necessarily an
 attempt to use the running compiler as its own template.
 

@@ -428,7 +428,8 @@ class EmbeddedCompilerTests(unittest.TestCase):
         with mock.patch.object(c, '_run_bootstrap') as runner:
             with self.assertRaises(c.EmbeddedCompileError) as caught:
                 c.compile_with_embedded_runtime(changed, self.options)
-        self.assertIn('page-rounded .bun end', str(caught.exception))
+        self.assertIn("the payload's final page", str(caught.exception))
+        self.assertLess(str(caught.exception).index('--source edited.js'), str(caught.exception).index('Layout:'))
         self.assertIn('original', str(caught.exception))
         self.assertIn('--source edited.js', str(caught.exception))
         runner.assert_not_called()
@@ -440,7 +441,7 @@ class EmbeddedCompilerTests(unittest.TestCase):
     def test_template_wrapper_and_start_checks(self):
         for field, value, message in (
             ('section_header_size', 4, 'eight-byte length'),
-            ('vaddr', 0x401080, 'start on a 4096-byte page'),
+            ('vaddr', 0x401080, 'start at a memory-page boundary'),
         ):
             image = h.BunImage(self.runtime)
             segment = image.elf.segments[0]
@@ -456,8 +457,60 @@ class EmbeddedCompilerTests(unittest.TestCase):
     def test_template_must_follow_the_linked_sections(self):
         image = h.BunImage(self.runtime)
         image.elf.sections[3]['vaddr'] -= 4096
-        with self.assertRaisesRegex(c.EmbeddedCompileError, 'first page boundary after'):
+        with self.assertRaisesRegex(c.EmbeddedCompileError, 'immediately after the linked sections'):
             c._validate_template_layout(image)
+
+    def moved_section_table(self, offset, stride=64):
+        image = h.BunImage(self.runtime)
+        elf = image.elf
+        table = bytearray(elf.e_shnum * stride)
+        for index in range(elf.e_shnum):
+            start = elf.e_shoff + index * elf.e_shentsize
+            table[index * stride:index * stride + 64] = self.runtime[start:start + 64]
+        strings = elf.sections[elf.e_shstrndx]
+        names = self.runtime[strings['foff']:strings['foff'] + strings['size']]
+        names_offset = max(len(self.runtime), offset + len(table))
+        output = bytearray(self.runtime)
+        output.extend(b'\0' * (names_offset + len(names) - len(output)))
+        output[offset:offset + len(table)] = table
+        output[names_offset:names_offset + len(names)] = names
+        struct.pack_into('<Q', output, 40, offset)
+        struct.pack_into('<H', output, 58, stride)
+        struct.pack_into('<Q', output, offset + elf.e_shstrndx * stride + 24, names_offset)
+        return bytes(output)
+
+    def test_section_table_must_be_in_the_tail_the_writer_moves(self):
+        image = h.BunImage(self.runtime)
+        segment = image.elf.segments[0]
+        file_end = segment['foff'] + segment['filesz']
+        for offset in (256, file_end - 1, file_end, file_end + 8):
+            with self.subTest(offset=offset):
+                data = self.moved_section_table(offset)
+                parsed = h.BunImage(data)  # The general reader accepts every case.
+                if offset < file_end:
+                    with mock.patch.object(c, '_run_bootstrap') as runner:
+                        with self.assertRaisesRegex(c.EmbeddedCompileError, 'section-header table starts before'):
+                            c.compile_with_embedded_runtime(data, self.options)
+                    runner.assert_not_called()
+                else:
+                    c._validate_template_layout(parsed)
+
+    def test_section_table_end_bound_is_already_checked_by_the_reader(self):
+        image = h.BunImage(self.runtime)
+        self.assertEqual(image.elf.e_shoff + image.elf.e_shnum * image.elf.e_shentsize, len(self.runtime))
+        c._validate_template_layout(image)
+        with self.assertRaisesRegex(h.BunFormatError, 'section header table out of range'):
+            h.BunImage(self.runtime[:-1])
+
+    def test_compiler_requires_the_public_writers_fixed_header_strides(self):
+        program_wide = bytearray(self.runtime)
+        struct.pack_into('<H', program_wide, 54, 64)
+        section_wide = self.moved_section_table(len(self.runtime), stride=72)
+        for data in (bytes(program_wide), section_wide):
+            with self.subTest(size=len(data)):
+                image = h.BunImage(data)
+                with self.assertRaisesRegex(c.EmbeddedCompileError, 'header sizes this Bun writer does not support'):
+                    c._validate_template_layout(image)
 
     def test_bun_template_error_has_actionable_context(self):
         runner = self.runner

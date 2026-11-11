@@ -269,6 +269,159 @@ class RecompileGraphTests(unittest.TestCase):
         with self.assertRaisesRegex(EmbeddedCompileError, 'shared leading comments in'):
             r._validate_resources(h.BunImage(changed), expected)
 
+    def test_duplicated_shared_comments_are_refused(self):
+        header = b'/*! Shared copyright fixture */\n// Version: shared\n'
+        def data(extra=b''):
+            return build_bun_elf([
+                _module('/$bunfs/root/cli', header + extra + b'export {};', module_format=1),
+                _module('/$bunfs/root/helper.js', header + b'export {};', module_format=1),
+            ])
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, expected, _, _ = self.materialize(directory, h.BunImage(data()))
+        with self.assertRaisesRegex(EmbeddedCompileError, 'duplicated shared leading comments'):
+            r._validate_resources(h.BunImage(data(b'/*! Shared copyright fixture */\n')), expected)
+
+    def test_line_comment_terminators_do_not_include_code(self):
+        for terminator in ('\n', '\r\n', '\r', '\u2028', '\u2029'):
+            with self.subTest(terminator=repr(terminator)):
+                source = ('// Copyright fixture' + terminator + 'globalThis.count++;\n').encode()
+                self.assertEqual(r._leading_comments(source), ['// Copyright fixture'])
+
+    def test_shared_legal_comments_move_to_banner_without_losing_module_comments(self):
+        shared = b'/*! Shared copyright fixture */\n// Version: shared\n'
+        own = [b'/*! Entry license */\n', b'/* @license Helper license */\n']
+        modules = [
+            _module('/$bunfs/root/cli', shared + own[0] + b'export {};', module_format=1),
+            _module('/$bunfs/root/helper.js', shared + own[1] + b'export {};', module_format=1),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            options, records, _, _, _ = self.materialize(directory, h.BunImage(build_bun_elf(modules)))
+            self.assertEqual(options['banner'].count('/*! Shared copyright fixture */'), 1)
+            for record, license_text in zip(records, own):
+                prepared = Path(record['path']).read_bytes()
+                self.assertNotIn(b'/*! Shared copyright fixture */', prepared)
+                self.assertNotIn(b'// Version: shared', prepared)
+                self.assertTrue(prepared.endswith(license_text + b'export {};'))
+                self.assertEqual(prepared.count(license_text), 1)
+
+    def test_comment_spans_and_removal_stop_before_code_for_every_terminator(self):
+        for terminator in ('\n', '\r\n', '\r', '\u2028', '\u2029'):
+            with self.subTest(terminator=repr(terminator)):
+                comment = '// Copyright fixture'
+                code = 'globalThis.count++;'
+                text = comment + terminator + code
+                self.assertEqual(r._leading_comment_ranges(text), [(0, len(comment), comment)])
+                prepared = r._without_shared_comments(text.encode(), [comment]).decode()
+                self.assertEqual(prepared, ' ' * len(comment) + terminator + code)
+        text = '\ufeff\u00a0/*! first\r\nsecond */\n/*! Module license */\nexport {};'
+        prepared = r._without_shared_comments(text.encode(), ['/*! first\r\nsecond */']).decode()
+        self.assertTrue(prepared.startswith('\ufeff\u00a0'))
+        self.assertEqual(prepared.count('\r\n'), 1)
+        self.assertTrue(prepared.endswith('/*! Module license */\nexport {};'))
+
+    def test_comment_like_string_is_not_counted_as_a_duplicate_banner(self):
+        header = b'/*! Shared copyright fixture */\n'
+        data = build_bun_elf([
+            _module('/$bunfs/root/cli', header + b'export const text="/*! Shared copyright fixture */";',
+                    module_format=1),
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, expected, _, _ = self.materialize(directory, h.BunImage(data))
+        r._validate_resources(h.BunImage(data), expected)
+
+    def test_assembled_banner_is_rescanned_for_executable_text(self):
+        for terminator in ('\n', '\r', '\r\n', '\u2028', '\u2029'):
+            with self.subTest(terminator=repr(terminator)):
+                with self.assertRaisesRegex(EmbeddedCompileError, 'shared banner contains code'):
+                    r._comment_banner(['// header' + terminator + 'run();'])
+        with self.assertRaisesRegex(EmbeddedCompileError, 'incomplete comment'):
+            r._comment_banner(['/* unfinished'])
+        self.assertEqual(r._comment_banner(['/*! license */', '// Version: fixture']),
+                         '/*! license */\n// Version: fixture\n')
+
+    def test_nonshared_bytes_and_body_comments_remain_unchanged(self):
+        shared = ['/*! čopyright */', '// Version: fixture']
+        body = '\nexport function value(){/*! čopyright */ return "č // not a comment";}\n'.encode()
+        source = '\ufeff/*! čopyright */\r\n\u00a0// Version: fixture\u2029'.encode() + body
+        prepared = r._without_shared_comments(source, shared)
+        expected = ('\ufeff' + ' ' * len(shared[0]) + '\r\n\u00a0' +
+                    ' ' * len(shared[1]) + '\u2029').encode() + body
+        self.assertEqual(prepared, expected)
+        data = build_bun_elf([_module('/$bunfs/root/cli', source, module_format=1)])
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, expected_modules, _, _ = self.materialize(directory, h.BunImage(data))
+        r._validate_resources(h.BunImage(data), expected_modules)
+
+    def test_generated_resource_module_also_requires_one_shared_prefix(self):
+        header = b'/*! Shared license */\n'
+        data = build_bun_elf([
+            _module('/$bunfs/root/cli', header + b'export {};', module_format=1),
+            _module('/$bunfs/root/data.bin', b'data', loader=5, module_format=0),
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, expected, _, generated = self.materialize(directory, h.BunImage(data))
+        for helper_source, valid in ((header + b'export {};', True),
+                                     (header * 2 + b'export {};', False),
+                                     (b'export {};', False)):
+            output = build_bun_elf([
+                _module('/$bunfs/root/cli', header + b'export {};', module_format=1),
+                _module('/$bunfs/root/data.bin', b'data', loader=5, module_format=0),
+                _module(next(iter(generated)), helper_source, module_format=1),
+            ])
+            with self.subTest(helper=helper_source):
+                if valid:
+                    r._validate_resources(h.BunImage(output), expected, generated)
+                else:
+                    with self.assertRaisesRegex(EmbeddedCompileError, 'shared leading comments'):
+                        r._validate_resources(h.BunImage(output), expected, generated)
+
+    def test_original_banner_survives_missing_partial_or_interleaved_edited_headers(self):
+        license_text = b'/*! Shared copyright fixture */'
+        version_text = b'// Version: original'
+        header = license_text + b'\n' + version_text + b'\n'
+        original_entry = header + b'// original entry\nexport {};'
+        helper = header + b'/*! Helper license */\nexport {};'
+        for edited_header in (b'', license_text + b'\n', version_text + b'\n',
+                              b'/*! Edited note */\n' + license_text + b'\n' + version_text + b'\n',
+                              license_text + b'\n' + license_text + b'\n'):
+            edited = edited_header + b'/*! Entry license */\nexport const value=7;'
+            data = build_bun_elf([
+                _module('/$bunfs/root/cli', edited, module_format=1),
+                _module('/$bunfs/root/helper.js', helper, module_format=1),
+            ])
+            with self.subTest(header=edited_header), tempfile.TemporaryDirectory() as directory:
+                options, records, expected, _, _ = r._materialize(
+                    h.BunImage(data), Path(directory), {'/$bunfs/root/cli': original_entry})
+                self.assertEqual(options['banner'], header.decode())
+                self.assertEqual(expected['/$bunfs/root/cli']['banner'],
+                                 [license_text.decode(), version_text.decode()])
+                prepared = Path(records[0]['path']).read_bytes()
+                self.assertNotIn(license_text, prepared)
+                self.assertNotIn(version_text, prepared)
+                self.assertTrue(prepared.endswith(b'/*! Entry license */\nexport const value=7;'))
+                if b'/*! Edited note */' in edited_header:
+                    self.assertIn(b'/*! Edited note */', prepared)
+                self.assertEqual(Path(records[0]['originalSource']).read_bytes(), original_entry)
+                self.assertIn(b'/*! Helper license */', Path(records[1]['path']).read_bytes())
+
+    def test_original_graph_without_shared_prefix_does_not_blank_edited_headers(self):
+        names = ('/$bunfs/root/cli', '/$bunfs/root/helper.js')
+        actual = b'/*! New edited header */\nexport {};'
+        data = build_bun_elf([_module(name, actual, module_format=1) for name in names])
+        originals = {names[0]: b'// entry\nexport {};', names[1]: b'// helper\nexport {};'}
+        with tempfile.TemporaryDirectory() as directory:
+            options, records, _, _, _ = r._materialize(h.BunImage(data), Path(directory), originals)
+            self.assertNotIn('banner', options)
+            for record in records:
+                self.assertEqual(Path(record['path']).read_bytes(), actual)
+
+    def test_repeated_comment_in_original_prefix_is_explicitly_refused(self):
+        source = b'/*! Repeated */\n/*! Repeated */\nexport {};'
+        data = build_bun_elf([_module('/$bunfs/root/cli', source, module_format=1)])
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(EmbeddedCompileError, 'original shared prefix repeats a comment'):
+                self.materialize(directory, h.BunImage(data))
+
     def test_different_module_comments_are_not_copied_to_every_module(self):
         data = build_bun_elf([
             _module('/$bunfs/root/cli', b'// entry only\nexport {};', module_format=1),
