@@ -1,0 +1,1 @@
+export function f(x){if(x){function k(){return 1}return k()}}

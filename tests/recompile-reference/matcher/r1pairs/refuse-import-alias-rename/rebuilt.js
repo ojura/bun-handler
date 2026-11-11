@@ -1,0 +1,1 @@
+import{a as b}from"./m.js";export const v=b();

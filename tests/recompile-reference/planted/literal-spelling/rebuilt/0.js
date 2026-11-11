@@ -1,0 +1,1 @@
+export const a="x",b=16,c=1000;

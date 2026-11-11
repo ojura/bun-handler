@@ -1,0 +1,1 @@
+export class S{#b=1;r(){return this.#b}}

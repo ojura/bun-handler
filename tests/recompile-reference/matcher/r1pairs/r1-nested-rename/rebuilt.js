@@ -1,0 +1,1 @@
+export function f(n2){let r2=n2+1;return r2}

@@ -1,0 +1,1 @@
+export function f(v){if(!1){bar(v)}return v}

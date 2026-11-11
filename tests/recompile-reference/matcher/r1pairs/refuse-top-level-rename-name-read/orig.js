@@ -1,0 +1,1 @@
+function a(){return 1}export const v=a.name;

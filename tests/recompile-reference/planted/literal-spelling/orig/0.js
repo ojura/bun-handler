@@ -1,0 +1,1 @@
+export const a='x',b=0x10,c=1e3;

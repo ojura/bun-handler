@@ -1,0 +1,1 @@
+export function f(d){d.p;return 1}

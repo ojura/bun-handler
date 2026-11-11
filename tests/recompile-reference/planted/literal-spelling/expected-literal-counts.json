@@ -1,0 +1,32 @@
+{
+ "modules": 1,
+ "literalTokens": 3,
+ "totals": {
+  "string quote ' -> \"": 1,
+  "number hex <-> decimal": 1,
+  "number exponent notation": 1
+ },
+ "examples": {
+  "string quote ' -> \"": [
+   [
+    "t",
+    "'x'",
+    "\"x\""
+   ]
+  ],
+  "number hex <-> decimal": [
+   [
+    "t",
+    "0x10",
+    "16"
+   ]
+  ],
+  "number exponent notation": [
+   [
+    "t",
+    "1e3",
+    "1000"
+   ]
+  ]
+ }
+}

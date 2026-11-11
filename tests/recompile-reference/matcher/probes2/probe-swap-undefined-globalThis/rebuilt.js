@@ -1,0 +1,1 @@
+export const a=globalThis,b=undefined;

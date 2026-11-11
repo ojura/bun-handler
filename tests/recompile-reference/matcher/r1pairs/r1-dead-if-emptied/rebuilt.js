@@ -1,0 +1,1 @@
+export function f(g){if(!1){}}

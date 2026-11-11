@@ -1,0 +1,1 @@
+var X=g();var a=X.p,b=X.q;export{a,b};

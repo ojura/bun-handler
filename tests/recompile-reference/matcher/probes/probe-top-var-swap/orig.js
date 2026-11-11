@@ -1,0 +1,1 @@
+export var a=g();export var b=h();

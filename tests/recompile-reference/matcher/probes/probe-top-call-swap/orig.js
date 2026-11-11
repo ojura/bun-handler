@@ -1,0 +1,1 @@
+g();h();export const v=1;

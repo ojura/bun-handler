@@ -1,0 +1,1 @@
+class B{}export const v=B.name;

@@ -1,0 +1,1 @@
+var x=1;import{a}from"./a.js";export{x,a};

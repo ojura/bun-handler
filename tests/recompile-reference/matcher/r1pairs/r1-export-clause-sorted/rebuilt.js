@@ -1,0 +1,1 @@
+var b=1,a=2;export{a,b};

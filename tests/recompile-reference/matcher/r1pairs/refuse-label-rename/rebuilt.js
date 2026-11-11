@@ -1,0 +1,1 @@
+export function f(){b:for(;;){break b}}

@@ -1,0 +1,1 @@
+export function f(){function a(){}return a.name}

@@ -1,0 +1,1 @@
+import"./b.js";import"./a.js";export const v=1;

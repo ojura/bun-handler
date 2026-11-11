@@ -516,6 +516,12 @@ From the repository root:
 python3 -I -B -m unittest discover -s . -v
 ```
 
+The [development comparison reference](tests/recompile-reference/README.md)
+preserves the research comparer, planted pairs, matcher probes and their
+third-party licences. Its [draft R1 specification](docs/recompile-comparison-draft.md)
+states the intended outcomes separately from the reference's results. These
+Node tools are separate from `compile`/`recompile` and the Python test suite.
+
 In the isolated environment described above, from `/`:
 
 ```sh
