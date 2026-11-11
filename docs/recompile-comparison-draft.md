@@ -105,27 +105,34 @@ checker, not descriptions of every decision the research tool currently makes.
   literal, `void 0`, global `undefined`/`Infinity`/`NaN`, or an operator applied
   to those values. Parts skipped by short-circuiting may contain other syntax.
   The discarded branch must not contain top-level `await`.
-- A logical fold that discards its left operand needs that same constant/effect
-  condition and the appropriate truthiness or nullishness. If it keeps the left
-  operand and discards the right, it needs a justified deciding value and must
-  preserve the module's top-level-await behavior.
+- A logical fold that discards its left operand requires that operand to meet
+  the conditional-fold evaluated-constant condition above and have the required
+  truthiness or nullishness.
+- A logical fold that keeps its left operand requires that operand's deciding
+  truthiness or nullishness to be certain under the same conditional-fold
+  evaluated-constant condition. The discarded right operand must not contain
+  top-level `await`.
 - Emptying a dead `if` branch keeps the test and compares it. Its truthiness must
-  be established under the supported constant conditions; the branch must not
-  contain a `var`, top-level `await` or a switch. `void` of an arbitrary expression
-  is not currently an allowed test, even if its evaluation is retained.
+  be certain under the conditional-fold evaluated-constant condition above; the
+  branch must not contain a `var`, top-level `await` or a switch. `void` of an
+  arbitrary expression is not currently an allowed test, even if its evaluation
+  is retained.
 - An empty or unused expression statement may be removed only from a statement
   list. An unused expression or right operand must be effect-free with certainly
   initialized reads, subject to the module-binding requirement above.
-- Removing a constant operand from a test requires a justified constant value,
-  the appropriate truthiness, and a context using only the whole expression's
-  truthiness.
+- Removing a constant operand from a test requires the removed operand to meet
+  the conditional-fold evaluated-constant condition above, have the appropriate
+  truthiness, and occur in a context using only the whole expression's truthiness.
+  Truthiness alone does not permit dropping `[g()]`: the call to `g()` would be
+  lost, as the `cls-and-true-right-call` negative pair demonstrates.
 - `a?b:undefined` may become `a&&b` only as an expression statement, with an
   alternate of `void 0` or the global `undefined`.
 - `a?b:c` may become `a||c` only as an expression statement, with an effect-free
   and certainly initialized `b`.
-- A folded template substitution needs the same evaluated-constant conditions,
-  equal cooked text, and an untagged template. Raw text and substitution behavior
-  of tagged templates must not be hidden by comparing only cooked text.
+- Every folded template substitution must meet the conditional-fold
+  evaluated-constant condition above. The cooked text must be equal and the
+  template must be untagged. Raw text and substitution behavior of tagged
+  templates must not be hidden by comparing only cooked text.
 - A block-function rewrite applies only to a function declaration that is neither
   async nor a generator, directly in a non-function block of strict code. Its
   binding is initialized at block entry, so the replacement `let` must be there.
