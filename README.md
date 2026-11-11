@@ -178,16 +178,22 @@ A single edited module can cause this refusal when a graph has text resources.
 Observed examples include `require("fs");`, `require.main === module;`,
 `console.log(typeof module);` and a read of `module.exports;`. Two modules that
 combine free `exports` references with named ESM exports can also cause an extra
-chunk without resources. Final helper-call counts are not a general allocation
-rule: option probes produced an extra chunk even when the final application
-module did not reference a helper.
+chunk without resources. Which modules use helpers in the final output does not
+always determine whether Bun emits another chunk. In tests with
+`ignoreDCEAnnotations: true` and without the `require` self-definition, Bun
+emitted a chunk used only by the generated resource module. The
+`process.env.NODE_ENV` and `process.browser` self-definitions remained enabled.
 
-The `require.main === module;` resource case is newly refused by the current
-settings. Earlier graph settings accepted it after rewriting code that throws
-`ReferenceError` verbatim, and the rebuilt fixture exited successfully. Without
-resources, the current settings accept the build and preserve that
-`ReferenceError`. The `require("fs");` resource case and the combined
-CommonJS/resource fixture were already refused under the earlier settings.
+With a text resource, the current settings refuse `require.main === module;`.
+Earlier settings accepted it after rewriting the expression, and the rebuilt
+program exited successfully even though the verbatim source throws
+`ReferenceError`. Without resources, the current settings accept the build and
+preserve that `ReferenceError`. The `require("fs");` resource case was already
+refused under the earlier settings.
+
+For bare `require;` in a graph with a resource, earlier settings refused the
+build. With the current options, Bun removes the statement and accepts a program
+that exits successfully instead of throwing the verbatim `ReferenceError`.
 
 The generic diagnostic does not identify a chunk as helper-only. Module names,
 loader/format fields and helper-like identifiers do not establish its contents.
@@ -198,9 +204,9 @@ for loading modules.
 
 Some CommonJS edits are accepted with changed behavior. For otherwise unbound
 names in ESM, `exports.x = 1;` and `module.exports.x = 1;` throw verbatim but are
-rewritten and accepted without an additional helper chunk. Bare `module;`,
-`exports;` and `require;` statements can disappear, turning a `ReferenceError`
-into successful execution. The current checks validate layout, module names,
+rewritten and accepted without an additional helper chunk. Bare `module;` and
+`exports;` statements can disappear, turning a `ReferenceError` into successful
+execution. The current checks validate layout, module names,
 bytecode and resources; the planned comparison of JavaScript bodies is not
 implemented. Helper-chunk refusal therefore does not detect all CommonJS changes.
 
@@ -227,8 +233,7 @@ and prevent splitting top-level `var` lists into separate statements.
 Calls marked `@__PURE__` are kept, including unused annotated declarations and
 standalone calls. The self-defines prevent the tested build-time substitutions
 for `NODE_ENV`, `process.browser` and retained `require` operations, including
-`typeof require`, `require(...)` and `require.resolve`. They do not preserve
-every access: an unused bare `require;` can be removed, as described above.
+`typeof require`, `require(...)` and `require.resolve`.
 Accepted fixtures without resources preserve the `ReferenceError` from unbound
 `require` calls; resource graphs can instead refuse the extra helper chunk.
 Project `compile` remains caller-configured.
