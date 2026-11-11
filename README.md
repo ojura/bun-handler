@@ -106,11 +106,13 @@ program runs with `NODE_ENV=production`. To keep that read at runtime, add:
 "define": {"process.env.NODE_ENV": "process.env.NODE_ENV"}
 ```
 
-Explicit caller definitions are kept. Bun also substitutes some `process`
-properties and CommonJS globals. Free `__dirname` and `__filename` references
-can embed the source project's absolute path on the build machine. These are
-bundler transformations, not changes made by the binary reader. The source
-transformations described below also matter when compiling a project.
+Explicit caller definitions and options are kept, including `treeShaking` and
+`ignoreDCEAnnotations`. With project defaults, Bun can remove unused declarations,
+imports and calls marked `@__PURE__`, and rewrite `require` expressions.
+It also substitutes some `process` properties and CommonJS globals. Free
+`__dirname` and `__filename` references can embed the source project's absolute
+path on the build machine. The source transformations described below also
+matter when compiling a project.
 
 To rebuild the executable's existing module graph:
 
@@ -127,10 +129,10 @@ python3 bun_handler.py recompile original-claude patched-claude --source edited.
 ```
 
 `recompile` retains every original JavaScript module as an entrypoint so computed
-imports can still use its name. Imports that Bun retains remain runtime imports,
-including relative paths and runtime-provided packages; it can remove unused
-built-in imports. The bundler cannot move their bodies into another chunk and
-change `import.meta.url`.
+imports can still use its name. Dependencies remain runtime imports, including
+relative paths and runtime-provided packages. Tree shaking is disabled to retain
+unused top-level declarations and built-in import specifiers. The bundler cannot
+move the original module bodies into another chunk and change `import.meta.url`.
 Separate compilation does not preserve every function name. Bun can rename
 nested bindings that share a name with an unbound name elsewhere in the module;
 this changes explicit or inferred function names, stack frames and function
@@ -157,7 +159,11 @@ Calls that Bun leaves for runtime, such as computed imports and
 
 The compiler generates fresh bytecode, source hashes, module metadata and a
 prelinked module graph, and reprints each JavaScript module. The output must have
-exactly the original module names plus the declared resource entrypoint.
+exactly the original module names plus the declared resource entrypoint. Some
+edits make multiple modules need Bun-generated helpers, for example when two
+modules combine free `exports` references with named ESM exports. Bun can put
+those helpers in a new shared chunk. Exact-name validation refuses that output
+and names the additional chunk.
 The native runtime, autoload settings, runtime-option bytes and embedded runtime
 arguments are checked against the input. This includes `--zero-fill-buffers`
 in current releases. The normal source repacker continues to invalidate caches
@@ -165,31 +171,56 @@ only for edited modules; compilation is an explicit operation.
 
 ### Source transformations
 
-`recompile` runs every module, edited or not, through Bun's bundler with
-`minify: false`. This prevents additional minification but does not turn off
-constant folding, unused-code removal or other rewrites. Reprinting changes
+`recompile` runs every module, edited or not, through Bun's bundler with these
+fixed options:
+
+```json
+{
+  "minify": false,
+  "treeShaking": false,
+  "ignoreDCEAnnotations": true,
+  "define": {
+    "process.env.NODE_ENV": "process.env.NODE_ENV",
+    "process.browser": "process.browser",
+    "require": "require"
+  }
+}
+```
+
+These options retain unused top-level declarations and built-in import specifiers,
+and prevent splitting top-level `var` lists into separate statements.
+Calls marked `@__PURE__` are kept, including unused annotated declarations and
+standalone calls. The self-defines preserve runtime
+access to `NODE_ENV`, `process.browser` and `require`, including `typeof require`,
+`require(...)` and `require.resolve`. Free `require` therefore remains undefined
+in ESM code that does not provide it. Project `compile` remains caller-configured.
+
+Bun still folds constant conditions, removes unused expression statements and
+operands, and applies other rewrites. Reprinting changes
 `Function.prototype.toString()` results, error-message source snippets and stack
 line/column positions. Position-based tools or vendor source maps may therefore
-point at the wrong source after a rebuild.
-
-Graph recompilation defines `process.env.NODE_ENV` and `process.browser` as
-themselves so those expressions remain runtime reads. Unlike project `compile`,
-its build configuration is fixed. Other transformations observed with the tested
-Bun runtimes include:
+point at the wrong source after a rebuild. Other observed transformations include:
 
 - On these Linux x64 runtimes, `process.platform` and `process.arch` become
   `"linux"` and `"x64"`, and `typeof process.versions.bun` becomes `"string"`.
   These substitutions are observable if code redefines those properties at runtime.
 - Because every module is an entrypoint, Bun can replace `import.meta.main` with
   `true` even in modules that the application imports as dependencies.
-- CommonJS expressions such as `typeof require`, free `exports`/`module` and
-  `require.main === module` are rewritten. Free `__dirname`/`__filename` can become
-  paths into a temporary build directory that is removed afterward.
+- Free `exports` and `module` are still rewritten. Keeping `require` as a runtime
+  reference prevents Bun from replacing `require.main === module` with a constant,
+  but the free `module` operand can still be renamed. Free `__dirname`/`__filename`
+  can become paths into a temporary build directory that is removed afterward.
 - Top-level `let`/`const` declarations can become `var`, and unused reads before
   lexical initialization can disappear. This changes when a `ReferenceError`
   occurs. An assignment to a top-level `const` can make Bun refuse compilation,
   even when the source program would throw only if that assignment were executed.
-- Calls marked `@__PURE__` can be removed even if the call has an effect.
+- Adjacent property reads in a declaration list can become destructuring. For
+  example, `var a = Reflect.p, b = Reflect.q` can become
+  `var {p: a, q: b} = Reflect`. A getter that replaces the global `Reflect` between
+  the reads changes which object supplies `q` in the original, but not in the
+  destructuring. A nullish base also produces different TypeError text.
+- Edited built-in imports can lose their `node:` prefix: for example,
+  `from "node:path"` can be printed as `from "path"`.
 - Anonymous default exports can receive a generated name instead of `"default"`.
 - Escaping non-ASCII template or regular-expression text can change tagged
   templates' raw values or a regular expression's `.source`.

@@ -357,6 +357,114 @@ def check_comment_line_terminators(runtime):
             after.unlink()
 
 
+def check_recompile_preventions(runtime):
+    with tempfile.TemporaryDirectory(prefix='bun-recompile-preventions-') as temporary:
+        root = Path(temporary)
+        (root / 'seed.js').write_text('console.log("seed");')
+        (root / 'helper.js').write_text('export const placeholder=1;')
+        options = {'entrypoints': ['./seed.js', './helper.js'], 'root': '.', 'splitting': True}
+        original = compile_with_embedded_runtime(runtime, options, working_directory=root)
+        image = h.BunImage(original.executable)
+        entry = image.entrypoint_module()
+        helper = next(m for m in image.source_modules() if m['name_str'].endswith('/helper.js'))
+
+        def build_pair(label, source):
+            changed = h.repack_module_sources(original.executable,
+                [(entry['index'], entry['name_bytes'], source.encode())], expected_sha256=None)
+            built = recompile_with_embedded_runtime(original.executable, h.extract_js(changed))
+            before, after = root / (label + '-before'), root / (label + '-after')
+            h._write_new_executable(before, changed)
+            h._write_new_executable(after, built.executable)
+            old_stdout, old_error = run(before, [])
+            new_stdout, new_error = run(after, [])
+            assert old_error == new_error == '', (label, old_error, new_error)
+            output = h.BunImage(built.executable)
+            printed = output.read_source(output.entrypoint_module()).decode()
+            before.unlink()
+            after.unlink()
+            return json.loads(old_stdout), json.loads(new_stdout), printed
+
+        program = '\n'.join([
+            'import {readFileSync as unusedRead} from "fs";',
+            'import {sep as unusedSep} from "path";',
+            'import {writeFileSync as unusedWrite} from "fs";',
+            'globalThis.preventionEvents=[];',
+            'globalThis.projectRequire=()=>"project-call";',
+            'globalThis.projectRequire.resolve=()=>"project-resolve";',
+            'function unusedTopLevel(){return unusedRead}',
+            'var unusedAlpha=11,unusedBeta=22;',
+            'function effect(label){globalThis.preventionEvents.push(label);return label}',
+            'var unusedPure=/* @__PURE__ */effect("declaration");',
+            '/* @__PURE__ */effect("statement");',
+            'function observe(fn){try{return {value:fn()}}catch(error){return {error:error.name}}}',
+            'console.log(JSON.stringify({events:globalThis.preventionEvents,requireType:typeof require,',
+            ' call:observe(()=>typeof require("fs")),resolve:observe(()=>require.resolve("fs")),',
+            ' main:observe(()=>require.main===module)}));',
+        ])
+        old, new, printed = build_pair('prevented-rewrites', program)
+        assert old == new, (old, new)
+        assert new['events'] == ['declaration', 'statement'] and new['requireType'] == 'undefined', new
+        assert all(new[key] == {'error': 'ReferenceError'} for key in ('call', 'resolve', 'main')), new
+        assert re.search(r'\bfunction\s+unusedTopLevel\s*\(', printed), printed
+        assert re.search(r'\bvar\s+unusedAlpha\s*=\s*11\s*,\s*unusedBeta\s*=\s*22\s*;', printed), printed
+        imports = re.findall(r'import\s*\{([^}]+)\}\s*from\s*"([^"]+)"', printed)
+        assert [target for _, target in imports] == ['fs', 'path', 'fs'], imports
+        assert [re.sub(r'\s+', '', names) for names, _ in imports] == [
+            'readFileSyncasunusedRead', 'sepasunusedSep', 'writeFileSyncasunusedWrite'], imports
+        print(json.dumps({'case': 'prevented-rewrites', 'values': new,
+                          'unused_declarations_retained': True, 'var_list_retained': True,
+                          'builtin_requests': [target for _, target in imports]}), flush=True)
+
+        (root / 'seed.js').write_text(program)
+        project = compile_with_embedded_runtime(runtime, dict(options, treeShaking=True,
+            ignoreDCEAnnotations=False, define={'require': 'globalThis.projectRequire'}), working_directory=root)
+        executable = root / 'project-options'
+        h._write_new_executable(executable, project.executable)
+        stdout, stderr = run(executable, [])
+        values = json.loads(stdout)
+        assert stderr == '' and values['events'] == [], (values, stderr)
+        assert values['call'] == {'value': 'string'} and values['resolve'] == {'value': 'project-resolve'}, values
+        project_image = h.BunImage(project.executable)
+        project_text = project_image.read_source(project_image.entrypoint_module()).decode()
+        assert 'unusedTopLevel' not in project_text and 'unusedAlpha' not in project_text, project_text
+        print(json.dumps({'case': 'project-prevention-options', 'caller_options_preserved': True,
+                          'values': values}), flush=True)
+        executable.unlink()
+        del project, project_image
+
+        old, new, printed = build_pair('builtin-respelling',
+            'import {sep} from "node:path"; console.log(JSON.stringify({sep}));')
+        assert old == new, (old, new)
+        assert re.search(r'from\s*"path"', printed) and 'node:path' not in printed, printed
+        print(json.dumps({'case': 'builtin-specifier-respelling', 'before': 'node:path', 'after': 'path'}), flush=True)
+
+        old, new, printed = build_pair('local-destructuring',
+            'var base={first:1,second:2};var left=base.first,right=base.second;'
+            'console.log(JSON.stringify([left,right]));')
+        assert old == new == [1, 2], (old, new)
+        assert re.search(r'var\s*\{\s*first\s*:\s*left\s*,\s*second\s*:\s*right\s*\}\s*=\s*base', printed), printed
+        print(json.dumps({'case': 'local-destructuring-merge', 'values': new, 'merge_observed': True}), flush=True)
+
+        old, new, printed = build_pair('global-destructuring',
+            'globalThis.Reflect={get p(){globalThis.Reflect={q:"new-q"};return "p"},q:"old-q"};'
+            'var first=Reflect.p,second=Reflect.q;console.log(JSON.stringify({first,second}));')
+        assert old == {'first': 'p', 'second': 'new-q'} and new == {'first': 'p', 'second': 'old-q'}, (old, new)
+        print(json.dumps({'case': 'global-destructuring-change', 'original': old, 'rebuilt': new,
+                          'effect': 'the destructuring reads the original global object'}), flush=True)
+
+        changed = h.repack_module_sources(original.executable, [
+            (entry['index'], entry['name_bytes'], b'exports.entryValue=1; export const result=()=>typeof exports;'),
+            (helper['index'], helper['name_bytes'], b'exports.helperValue=2; export const result=()=>typeof exports;'),
+        ], expected_sha256=None)
+        try:
+            recompile_with_embedded_runtime(original.executable, h.extract_js(changed))
+        except EmbeddedCompileError as error:
+            assert 'compiler introduced unexpected module names: /$bunfs/root/chunk-' in str(error), str(error)
+            print(json.dumps({'case': 'shared-helper-chunk', 'refused': True, 'error': str(error)}), flush=True)
+        else:
+            raise AssertionError('the extra shared helper chunk was accepted')
+
+
 def check_module_reflection(runtime):
     with tempfile.TemporaryDirectory(prefix='bun-module-reflection-') as temporary:
         root = Path(temporary)
@@ -542,6 +650,7 @@ def main(binary):
     data = binary.read_bytes()
     check_recompile_options(data)
     check_comment_line_terminators(data)
+    check_recompile_preventions(data)
     check_module_reflection(data)
     check_singletons_and_cycles(data)
     source = h.extract_js(data)

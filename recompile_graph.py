@@ -193,10 +193,11 @@ def _materialize(image, directory, original_sources=None):
         'entrypoints': entrypoints, 'root': str(directory), 'format': 'esm',
         'splitting': True, 'sourcemap': 'none',
         'minify': False,
-        # These self-defines keep Bun from replacing runtime reads with its
-        # build-time NODE_ENV and browser-target defaults.
+        'treeShaking': False,
+        'ignoreDCEAnnotations': True,
+        # Keep runtime access to NODE_ENV, process.browser and require.
         'define': {'process.env.NODE_ENV': 'process.env.NODE_ENV',
-                   'process.browser': 'process.browser'},
+                   'process.browser': 'process.browser', 'require': 'require'},
         'naming': {'entry': '[dir]/[name].[ext]', 'chunk': 'chunk-[hash].[ext]',
                    'asset': '[name].[ext]'},
     }
@@ -261,9 +262,12 @@ def recompile_with_embedded_runtime(runtime_data, modified_source=None, *, timeo
     modified_source, when supplied, is the UTF-8 output of extract_js() with edits.
     The normal repacker validates its module identities before compilation. This
     function executes the compiler but does not execute the rebuilt application.
-    It preserves runtime NODE_ENV/process.browser reads and shared leading
-    comments. Other Bun bundler transformations still apply to every module,
-    including nested renaming and changes to function source and stack positions.
+    Its fixed options retain top-level declarations, built-in import specifiers
+    and annotated calls, and keep NODE_ENV/process.browser/require access at
+    runtime. It restores shared leading comments from the original graph.
+    Bun can still rename nested bindings, merge property reads into
+    destructuring, remove node: prefixes from imports, and change function
+    source and stack positions.
     Unsupported graphs and compiler failures raise EmbeddedCompileError; invalid
     Python arguments and filesystem errors use TypeError, ValueError and OSError.
     """

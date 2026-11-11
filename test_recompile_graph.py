@@ -247,11 +247,19 @@ class RecompileGraphTests(unittest.TestCase):
             with self.assertRaisesRegex(EmbeddedCompileError, 'ESM module into a resource'):
                 r._validate_resources(image, expected)
 
-    def test_graph_options_preserve_runtime_environment_reads(self):
+    def test_graph_options_preserve_runtime_environment_and_require_reads(self):
         with tempfile.TemporaryDirectory() as directory:
             options, _, _, _, _ = self.materialize(directory)
         self.assertEqual(options['define'], {
-            'process.env.NODE_ENV': 'process.env.NODE_ENV', 'process.browser': 'process.browser'})
+            'process.env.NODE_ENV': 'process.env.NODE_ENV', 'process.browser': 'process.browser',
+            'require': 'require'})
+
+    def test_graph_options_retain_declarations_imports_and_annotated_calls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options, _, _, _, _ = self.materialize(directory)
+        self.assertIs(options['treeShaking'], False)
+        self.assertIs(options['ignoreDCEAnnotations'], True)
+        self.assertIs(options['minify'], False)
 
     def test_common_leading_comments_become_the_build_banner(self):
         header = b'// @bun @bytecode\n// Copyright fixture\n\n// Version: 1.2.3\n'

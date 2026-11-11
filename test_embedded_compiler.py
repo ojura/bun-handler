@@ -419,9 +419,19 @@ class EmbeddedCompilerTests(unittest.TestCase):
         self.assertIn('build diagnostic: example warning', str(caught.exception))
 
     def test_project_compile_keeps_explicit_defines(self):
-        self.options['define'] = {'process.env.NODE_ENV': '"requested"', 'process.browser': 'true'}
+        self.options['define'] = {'process.env.NODE_ENV': '"requested"', 'process.browser': 'true',
+                                  'require': 'globalThis.projectRequire'}
         self.compile()
         self.assertEqual(self.calls[0][2]['options']['define'], self.options['define'])
+
+    def test_project_compile_keeps_explicit_tree_shaking_and_annotation_options(self):
+        self.options.update(treeShaking=True, ignoreDCEAnnotations=False)
+        self.compile()
+        actual = self.calls[0][2]['options']
+        self.assertIs(actual['treeShaking'], True)
+        self.assertIs(actual['ignoreDCEAnnotations'], False)
+        self.assertIs(self.options['treeShaking'], True)
+        self.assertIs(self.options['ignoreDCEAnnotations'], False)
 
     def test_unaligned_repacked_template_is_refused_before_compilation(self):
         changed = h.repack_with_js(self.runtime, b'console.log("source"); // length-changing edit')
