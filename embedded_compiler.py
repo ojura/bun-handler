@@ -174,8 +174,8 @@ def _validate_template_layout(image):
     src/exe_format/elf.rs:214-514, :563-567 and :575-579. The exact private
     revisions inside Claude are unavailable. Native tests establish the page
     alignment refusals. Table placement and header-width checks follow the
-    public source and unexecuted synthetic tests. This does not change the
-    normal source repacker's broader accepted ELF layouts.
+    public source and unexecuted synthetic tests. The normal source repacker
+    accepts broader ELF layouts.
     """
     section, elf = image.bun_section, image.elf
     # The public writer steps through native ELF64 structs, not e_*entsize.
