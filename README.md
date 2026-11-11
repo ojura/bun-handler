@@ -159,15 +159,50 @@ Calls that Bun leaves for runtime, such as computed imports and
 
 The compiler generates fresh bytecode, source hashes, module metadata and a
 prelinked module graph, and reprints each JavaScript module. The output must have
-exactly the original module names plus the declared resource entrypoint. Some
-edits make multiple modules need Bun-generated helpers, for example when two
-modules combine free `exports` references with named ESM exports. Bun can put
-those helpers in a new shared chunk. Exact-name validation refuses that output
-and names the additional chunk.
+exactly the original module names plus the declared resource entrypoint.
 The native runtime, autoload settings, runtime-option bytes and embedded runtime
 arguments are checked against the input. This includes `--zero-fill-buffers`
 in current releases. The normal source repacker continues to invalidate caches
 only for edited modules; compilation is an explicit operation.
+
+### Additional generated modules
+
+Exact-name validation rejects every extra module and reports its bunfs name.
+Bun can generate additional chunks for runtime helpers. In tests on 2.1.314,
+2.1.316, 2.1.319 and 2.1.322, an edited application module used the CommonJS
+wrapper `__commonJS` while the generated text-resource module used `__require`.
+The helpers were placed together in an additional chunk, which was refused.
+The participating modules can need different helpers.
+
+A single edited module can cause this refusal when a graph has text resources.
+Observed examples include `require("fs");`, `require.main === module;`,
+`console.log(typeof module);` and a read of `module.exports;`. Two modules that
+combine free `exports` references with named ESM exports can also cause an extra
+chunk without resources. Final helper-call counts are not a general allocation
+rule: option probes produced an extra chunk even when the final application
+module did not reference a helper.
+
+The `require.main === module;` resource case is newly refused by the current
+settings. Earlier graph settings accepted it after rewriting code that throws
+`ReferenceError` verbatim, and the rebuilt fixture exited successfully. Without
+resources, the current settings accept the build and preserve that
+`ReferenceError`. The `require("fs");` resource case and the combined
+CommonJS/resource fixture were already refused under the earlier settings.
+
+The generic diagnostic does not identify a chunk as helper-only. Module names,
+loader/format fields and helper-like identifiers do not establish its contents.
+For additional JavaScript it explains helper generation as a possible cause;
+non-JavaScript extras keep the generic error. For CommonJS module operations in
+edited ESM, use ESM imports/exports or the module's existing `import.meta.require`
+for loading modules.
+
+Some CommonJS edits are accepted with changed behavior. For otherwise unbound
+names in ESM, `exports.x = 1;` and `module.exports.x = 1;` throw verbatim but are
+rewritten and accepted without an additional helper chunk. Bare `module;`,
+`exports;` and `require;` statements can disappear, turning a `ReferenceError`
+into successful execution. The current checks validate layout, module names,
+bytecode and resources; the planned comparison of JavaScript bodies is not
+implemented. Helper-chunk refusal therefore does not detect all CommonJS changes.
 
 ### Source transformations
 
@@ -190,10 +225,13 @@ fixed options:
 These options retain unused top-level declarations and built-in import specifiers,
 and prevent splitting top-level `var` lists into separate statements.
 Calls marked `@__PURE__` are kept, including unused annotated declarations and
-standalone calls. The self-defines preserve runtime
-access to `NODE_ENV`, `process.browser` and `require`, including `typeof require`,
-`require(...)` and `require.resolve`. Free `require` therefore remains undefined
-in ESM code that does not provide it. Project `compile` remains caller-configured.
+standalone calls. The self-defines prevent the tested build-time substitutions
+for `NODE_ENV`, `process.browser` and retained `require` operations, including
+`typeof require`, `require(...)` and `require.resolve`. They do not preserve
+every access: an unused bare `require;` can be removed, as described above.
+Accepted fixtures without resources preserve the `ReferenceError` from unbound
+`require` calls; resource graphs can instead refuse the extra helper chunk.
+Project `compile` remains caller-configured.
 
 Bun still folds constant conditions, removes unused expression statements and
 operands, and applies other rewrites. Reprinting changes

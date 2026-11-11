@@ -232,7 +232,14 @@ def _validate_resources(image, expected, generated_names=()):
         raise EmbeddedCompileError('compiler omitted required module names: ' + ', '.join(missing))
     extra = sorted(set(modules) - required_names)
     if extra:
-        raise EmbeddedCompileError('compiler introduced unexpected module names: ' + ', '.join(extra))
+        message = 'compiler introduced unexpected module names: ' + ', '.join(extra)
+        # Loader/format identify JavaScript records, not helper-only contents.
+        if any(modules[name]['loader'] in h._JS_LOADERS and modules[name]['module_format'] in (1, 2)
+               for name in extra):
+            message += ('\nOne possible cause is Bun runtime-helper generation for CommonJS expressions '
+                        'in a graph with resources. For module operations in edited ESM, use ESM '
+                        "imports/exports or the module's existing import.meta.require for loading modules.")
+        raise EmbeddedCompileError(message)
     shared_banner = next((before['banner'] for before in expected.values() if 'banner' in before), [])
     for name in generated_names:
         module = modules[name]
@@ -263,11 +270,15 @@ def recompile_with_embedded_runtime(runtime_data, modified_source=None, *, timeo
     The normal repacker validates its module identities before compilation. This
     function executes the compiler but does not execute the rebuilt application.
     Its fixed options retain top-level declarations, built-in import specifiers
-    and annotated calls, and keep NODE_ENV/process.browser/require access at
-    runtime. It restores shared leading comments from the original graph.
-    Bun can still rename nested bindings, merge property reads into
-    destructuring, remove node: prefixes from imports, and change function
-    source and stack positions.
+    and annotated calls, and prevent tested substitutions of runtime reads and
+    require operations that remain in the output. Unused bare require, module
+    or exports statements can still disappear. Assignments to exports or
+    module.exports properties can be rewritten and accepted. Extra modules are
+    refused. For extra JavaScript, the diagnostic mentions helper generation as
+    a possible cause.
+    It restores shared leading comments from the original graph. Bun can still
+    rename nested bindings, merge property reads into destructuring, remove node:
+    prefixes from imports, and change function source and stack positions.
     Unsupported graphs and compiler failures raise EmbeddedCompileError; invalid
     Python arguments and filesystem errors use TypeError, ValueError and OSError.
     """

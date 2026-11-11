@@ -197,6 +197,42 @@ class RecompileGraphTests(unittest.TestCase):
             with self.assertRaisesRegex(EmbeddedCompileError, 'unexpected module names'):
                 r._validate_resources(h.BunImage(fixture(generated=True)), expected)
 
+    def test_extra_javascript_is_not_classified_from_helper_names(self):
+        entry = _module('/$bunfs/root/cli', b'export {};', bytecode=b'cache', module_format=1)
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, expected, _, _ = self.materialize(directory, h.BunImage(build_bun_elf([entry])))
+        messages = []
+        for source, fmt in (
+            (b'globalThis.sideEffect=1; export const value=2;', 1),
+            (b'export const __commonJS=1; export const __require=2; globalThis.sideEffect=3;', 1),
+            (b'module.exports={__commonJS:1}; globalThis.sideEffect=4;', 2),
+        ):
+            with self.subTest(source=source, format=fmt):
+                output = build_bun_elf([entry, _module('/$bunfs/root/extra.js', source,
+                                                      bytecode=b'cache', module_format=fmt)])
+                with self.assertRaises(EmbeddedCompileError) as caught:
+                    r._validate_resources(h.BunImage(output), expected)
+                message = str(caught.exception)
+                self.assertTrue(message.startswith('compiler introduced unexpected module names: /$bunfs/root/extra.js'))
+                self.assertIn('One possible cause', message)
+                self.assertIn('ESM imports/exports', message)
+                self.assertIn('existing import.meta.require', message)
+                self.assertNotIn('__commonJS', message)
+                self.assertNotIn('__require', message)
+                messages.append(message)
+        self.assertEqual(messages, [messages[0]] * len(messages))
+
+    def test_extra_non_javascript_keeps_the_generic_diagnostic(self):
+        entry = _module('/$bunfs/root/cli', b'export {};', bytecode=b'cache', module_format=1)
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, expected, _, _ = self.materialize(directory, h.BunImage(build_bun_elf([entry])))
+        output = build_bun_elf([entry, _module('/$bunfs/root/extra.bin', b'__commonJS __require',
+                                              loader=h.BUN_LOADER_FILE, module_format=0)])
+        with self.assertRaises(EmbeddedCompileError) as caught:
+            r._validate_resources(h.BunImage(output), expected)
+        self.assertEqual(str(caught.exception),
+                         'compiler introduced unexpected module names: /$bunfs/root/extra.bin')
+
     def test_exact_names_allow_only_the_declared_resource_entry(self):
         with tempfile.TemporaryDirectory() as directory:
             _, _, expected, _, generated = self.materialize(directory)
