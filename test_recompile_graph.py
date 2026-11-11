@@ -269,6 +269,34 @@ class RecompileGraphTests(unittest.TestCase):
         with self.assertRaisesRegex(EmbeddedCompileError, 'shared leading comments in'):
             r._validate_resources(h.BunImage(changed), expected)
 
+    def test_reversed_shared_comments_with_equal_counts_are_refused(self):
+        comments = [b'/*! Copyright fixture */', b'// Version: fixture']
+        header = b'\n'.join(comments) + b'\n'
+        reversed_header = b'\n'.join(reversed(comments)) + b'\n'
+        names = ('/$bunfs/root/cli', '/$bunfs/root/helper.js')
+        def compiled_image(headers):
+            return h.BunImage(build_bun_elf([
+                _module(name, current + b'export {};', bytecode=b'synthetic cache', module_format=1)
+                for name, current in zip(names, headers)
+            ]))
+        original = compiled_image([header, header])
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, expected, _, _ = self.materialize(directory, original)
+        r._validate_resources(original, expected)
+        for index, name in enumerate(names):
+            with self.subTest(module=name):
+                headers = [header, header]
+                headers[index] = reversed_header
+                output = compiled_image(headers)
+                actual = r._leading_comments(output.read_source(output.modules[index]))
+                wanted = expected[name]['banner']
+                self.assertEqual(len(actual), len(set(actual)))
+                self.assertCountEqual(actual, wanted)
+                self.assertNotEqual(actual, wanted)
+                with self.assertRaisesRegex(EmbeddedCompileError, 'changed the shared leading comments') as caught:
+                    r._validate_resources(output, expected)
+                self.assertIn(name, str(caught.exception))
+
     def test_duplicated_shared_comments_are_refused(self):
         header = b'/*! Shared copyright fixture */\n// Version: shared\n'
         def data(extra=b''):
