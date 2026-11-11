@@ -1,2 +1,3 @@
-# Preserve imported third-party runtime source byte-for-byte.
-** -whitespace
+# Preserve the upstream whitespace-only line in these two runtime copies.
+node_modules/estraverse/estraverse.js -whitespace
+node_modules/esrecurse/node_modules/estraverse/estraverse.js -whitespace
