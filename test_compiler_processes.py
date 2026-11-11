@@ -17,19 +17,27 @@ from unittest import mock
 import embedded_compiler as compiler
 
 
+# The child must outlive the compiler's <3-second return and the death check.
+CHILD_LIFETIME_SECONDS = 60
+CHILD_DEATH_WAIT_SECONDS = 10
+
+
 def alive(pid):
     try:
         stat = Path(f'/proc/{pid}/stat').read_text()
     except (FileNotFoundError, ProcessLookupError):
         return False
-    return stat[stat.rfind(')') + 2:].split()[0] != 'Z'
+    # proc_pid_stat(5) defines Z as zombie and X as dead.
+    return stat[stat.rfind(')') + 2:].split()[0] not in ('Z', 'X')
 
 
-def wait_dead(pid, seconds=1):
+def wait_dead(pid, seconds=CHILD_DEATH_WAIT_SECONDS):
     deadline = time.monotonic() + seconds
-    while alive(pid) and time.monotonic() < deadline:
+    while alive(pid):
+        if time.monotonic() >= deadline:
+            return False
         time.sleep(0.01)
-    return not alive(pid)
+    return True
 
 
 def process_details(pid):
@@ -73,7 +81,7 @@ def fixture(root, wait):
     script.write_text(
         '#!/bin/sh\n'
         'echo $$ > "$GROUP_FILE"\n'
-        '/bin/sleep 4 &\n'
+        f'/bin/sleep {CHILD_LIFETIME_SECONDS} &\n'
         'echo $! > "$CHILD_FILE"\n' + ('wait\n' if wait else 'exit 0\n'))
     script.chmod(0o700)
     env = {'PATH': '/usr/bin:/bin', 'GROUP_FILE': str(root / 'group.pid'),
@@ -96,6 +104,44 @@ def cleanup(root):
 
 
 class ProcessStateTests(unittest.TestCase):
+    def test_fixture_child_lives_for_sixty_seconds(self):
+        self.assertEqual(CHILD_LIFETIME_SECONDS, 60)
+        with tempfile.TemporaryDirectory() as temporary:
+            for should_wait in (False, True):
+                script, _ = fixture(Path(temporary), wait=should_wait)
+                text = script.read_text()
+                self.assertIn('/bin/sleep 60 &\n', text)
+                self.assertTrue(text.endswith('wait\n' if should_wait else 'exit 0\n'))
+
+    def test_default_child_death_window_is_ten_seconds(self):
+        self.assertEqual(CHILD_DEATH_WAIT_SECONDS, 10)
+        with mock.patch(__name__ + '.alive', return_value=True) as living, \
+                mock.patch.object(time, 'monotonic', side_effect=[0, 0, 9.9, 10]) as clock, \
+                mock.patch.object(time, 'sleep') as pause:
+            self.assertFalse(wait_dead(555))
+        self.assertEqual(clock.call_count, 4)
+        self.assertEqual(living.call_count, 3)
+        self.assertEqual(pause.call_args_list, [mock.call(0.01), mock.call(0.01)])
+
+    def test_zombie_and_dead_states_are_dead_and_live_states_are_alive(self):
+        for state in ('Z', 'X', 'R', 'S', 'D', 'T', 't', 'P', 'I'):
+            with self.subTest(state=state), \
+                    mock.patch.object(Path, 'read_text', return_value=f'555 (sleep) {state} 1 444 444\n'):
+                self.assertEqual(alive(555), state not in ('Z', 'X'))
+
+    def test_wait_returns_at_the_first_dead_observation(self):
+        for observations, clocks, expected_reads, expected_sleeps in (
+            ([False, True], [0], 1, 0),
+            ([True, False, True], [0, 0], 2, 1),
+        ):
+            with self.subTest(observations=observations), \
+                    mock.patch(__name__ + '.alive', side_effect=observations) as living, \
+                    mock.patch.object(time, 'monotonic', side_effect=clocks), \
+                    mock.patch.object(time, 'sleep') as pause:
+                self.assertTrue(wait_dead(555))
+                self.assertEqual(living.call_count, expected_reads)
+                self.assertEqual(pause.call_count, expected_sleeps)
+
     def test_missing_stat_file_means_the_process_exited(self):
         with mock.patch.object(Path, 'read_text', side_effect=FileNotFoundError):
             self.assertFalse(alive(123))
@@ -233,6 +279,49 @@ class CompilerProcessTests(unittest.TestCase):
                     raise
             finally:
                 cleanup(root)
+
+    def test_missing_child_kill_fails_before_natural_expiry(self):
+        actual_killpg = os.killpg
+        actual_cleanup = cleanup
+        groups = []
+        observed = {}
+        started = time.monotonic()
+        def kill_bootstrap_only(group, sig):
+            # Deliberately omit the child's signal, using the recorded bootstrap
+            # PID supplied by _run_bootstrap, not a looked-up parent process.
+            self.assertGreater(group, 1)
+            self.assertEqual(sig, signal.SIGKILL)
+            self.assertEqual(os.getpgid(group), group)
+            groups.append(group)
+            os.kill(group, sig)
+        def observe_and_cleanup(root):
+            try:
+                child = int((root / 'child.pid').read_text())
+                observed.update(child=child, expected_group=int((root / 'group.pid').read_text()),
+                                alive_before_cleanup=alive(child),
+                                elapsed_before_cleanup=time.monotonic() - started)
+                observed['child_group'] = os.getpgid(child)
+            finally:
+                actual_cleanup(root)
+        try:
+            with mock.patch.object(compiler.os, 'killpg', side_effect=kill_bootstrap_only), \
+                    mock.patch(__name__ + '.cleanup', side_effect=observe_and_cleanup):
+                case = CompilerProcessTests('test_timeout_kills_the_actual_process_group')
+                with self.assertRaises(AssertionError) as caught:
+                    case.test_timeout_kills_the_actual_process_group()
+        finally:
+            for group in groups:
+                try:
+                    actual_killpg(group, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        self.assertIn('survived its timeout', str(caught.exception))
+        self.assertTrue(observed['alive_before_cleanup'], observed)
+        self.assertEqual(groups, [observed['expected_group']])
+        self.assertEqual(observed['child_group'], observed['expected_group'])
+        self.assertGreaterEqual(observed['elapsed_before_cleanup'], CHILD_DEATH_WAIT_SECONDS)
+        self.assertLess(observed['elapsed_before_cleanup'], CHILD_LIFETIME_SECONDS)
+        self.assertTrue(wait_dead(observed['child']), observed)
 
     def test_normal_exit_also_stops_descendants(self):
         with tempfile.TemporaryDirectory() as temporary:
