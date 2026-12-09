@@ -26,7 +26,7 @@ def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), 
     struct.pack_into('<IHHI', program, 960, 1 | (1 << 24), 0, 224, 24)
     # EnvironmentData shares the table of shape pointers, but has a different
     # format. Its bytes deliberately resemble plausible object field counts.
-    struct.pack_into('<IIIIIII', program, 976, 3, 4, 2, 1, 32, 1, 0)
+    struct.pack_into('<IIIIIII', program, 976, 3, 4, 2, 1, 32, 0, 0)
     table('types', 1004, struct.pack('<I', 0))
     table('layouts', 1008, struct.pack('<III', 0, 928, 976))
     table('allocationRows', 1020, b'\x01\0\0\0\0\0')
@@ -324,6 +324,37 @@ class AotRecordTests(unittest.TestCase):
     def test_environment_shapes_do_not_decode_as_object_layouts(self):
         with self.assertRaisesRegex(NotImplementedError, 'environment'):
             self.records().record_layout(2)
+
+    def test_environment_format_keeps_lexical_closure_and_coroutine_kinds_distinct(self):
+        base = self.where['program']
+        for kind, name in ((3, 'environment'), (4, 'closure'), (5, 'coroutine_frame')):
+            data = change(self.data, base + 976, '<I', kind)
+            layout = self.records(data).environment_layout(2)
+            self.assertEqual((layout['kind'], layout['shape'], layout['index'], layout['size']),
+                             (name, 2, 4, 32))
+            self.assertEqual(layout['name'], 'setting')
+        closure = change(change(self.data, base + 976, '<I', 4), base + 992, '<I', 0)
+        self.assertEqual(self.records(closure).environment_layout(2)['size'], 0)
+        with self.assertRaises(NotImplementedError):
+            self.records().environment_layout(1)
+
+    def test_environment_variable_names_slots_and_reference_extent(self):
+        base = self.where['program']
+        data = bytearray(self.data)
+        struct.pack_into('<I', data, base + self.where['tables']['layouts'] + 8, 1200)
+        struct.pack_into('<6Ii', data, base + 1200, 3, 4, 2, 1, 32, 2, 56)
+        struct.pack_into('<4I', data, base + 1228, 0xffffffff, 8, 0x80000001, 24)
+        struct.pack_into('<4I', data, base + 1256, 1, 0, 0, 24)
+        layout = self.records(data).environment_layout(2)
+        self.assertEqual([(v['name'], v['is_module'], v['offset']) for v in layout['variables']],
+                         [(None, False, 8), ('setting', True, 24)])
+        for offset, fmt, value in ((1200, '<I', 0), (1200, '<I', 3 | (1 << 8)),
+                                  (1204, '<I', 6), (1208, '<I', 1), (1216, '<I', 7),
+                                  (1220, '<I', 0xffffffff), (1224, '<i', -2000),
+                                  (1232, '<I', 32), (1232, '<I', 19 << 24),
+                                  (1236, '<I', 100000), (1256, '<I', 0xffffffff)):
+            with self.subTest(offset=offset, value=value), self.assertRaises(h.BunFormatError):
+                self.records(change(data, base + offset, fmt, value)).environment_layout(2)
 
     def test_unnamed_builtin_result_fields_are_distinct_slots(self):
         data = bytearray(self.data)

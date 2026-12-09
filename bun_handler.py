@@ -160,7 +160,7 @@ class _CompiledProgramRecords:
         'allocationForms': (6, 10), 'returnedCaptures': (22, 8),
         'keyedLookups': (23, 8), 'functionRecordNumbers': (29, 1),
         'sourceFunctions': (32, 4), 'data': (57, 8), 'builtinCells': (59, 4),
-        'constantAndUnlockedBuiltinMembers': (61, 4),
+        'constantAndUnlockedBuiltinMembers': (61, 4), 'modules': (66, 40),
     }
     LAYOUT_KINDS = ('record', 'instance', 'container', 'environment', 'closure',
                     'coroutine_frame', 'builtin_result', 'module_namespace')
@@ -529,6 +529,49 @@ class _CompiledProgramRecords:
         return dict(shape=shape, index=index, kind=self.LAYOUT_KINDS[kind], size=size,
             flags=flags, offset=offset, fields=tuple(fields), orders=orders,
             order_offset=order_offset, references_offset=references)
+
+    def environment_layout(self, shape):
+        """Decode the EnvironmentData format used by environment-like shapes.
+
+        Closure records share this format but retain their distinct kind. A
+        consumer that needs a lexical environment must check that kind itself.
+        Variable slots keep their encoded representation; only JSValue slots
+        are interpreted as inline eight-byte values here.
+        """
+        self._index(shape, self.shape_count + 1, 'environment shape')
+        if shape < self.first_environment_shape:
+            raise NotImplementedError('AOT object shapes are not environment layouts')
+        offset = self._u32(self.table('layouts'), shape * 4, 'environment offset')
+        if not offset:
+            return None
+        kind_module, index, stored_shape, name, size, count, references = self._unpack(
+            '<6Ii', self._program, offset, 'environment layout')
+        kind, module_after_none = kind_module & 255, kind_module >> 8
+        if (kind not in (3, 4, 5) or stored_shape != shape or index >= self.layout_index_count
+                or (size < 8 and kind != 4) or size % 8 or module_after_none > self.table_count('modules')):
+            raise BunFormatError('AOT environment layout has invalid kind, identity, module or size')
+        self._slice(self._program, offset + 28, count * 8, 'environment variables')
+        if references:
+            start = offset + references
+            counts = self._unpack('<3I', self._program, start, 'environment reference counts')
+            self._slice(self._program, start, (3 + sum(counts)) * 4, 'environment references')
+        variables = []
+        for number in range(count):
+            name_flags, slot = self._unpack('<II', self._program, offset + 28 + number * 8,
+                                            'environment variable')
+            name_number = None if name_flags == 0xffffffff else name_flags & 0x7fffffff
+            representation, slot_offset = slot >> 24, slot & 0xffffff
+            if representation >= len(self.SLOT_NAMES):
+                raise BunFormatError('AOT environment variable has an invalid slot')
+            if representation == 0 and (slot_offset < 8 or slot_offset + 8 > size):
+                raise BunFormatError('AOT environment variable exceeds its allocated cell')
+            variables.append(dict(index=number, name_number=name_number,
+                name=None if name_number is None else self.string_header(name_number),
+                is_module=name_flags != 0xffffffff and bool(name_flags & (1 << 31)),
+                representation=self.SLOT_NAMES[representation], offset=slot_offset, slot=slot))
+        return dict(shape=shape, index=index, kind=self.LAYOUT_KINDS[kind], size=size,
+            module_after_none=module_after_none, name_number=name, name=self.string_header(name),
+            offset=offset, variables=tuple(variables), references_offset=references)
 
     def allocation(self, row_index):
         self._index(row_index, self.table_count('allocationRows'), 'allocation row')
