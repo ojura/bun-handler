@@ -273,7 +273,8 @@ class _CompiledProgramRecords:
         'sourceFunctions': (32, 4), 'closureFactNumbers': (34, 2), 'closureFacts': (35, 4),
         'functionsWithLargeCounts': (36, 7), 'closureCells': (37, 4),
         'data': (57, 8), 'builtinCells': (59, 4),
-        'constantAndUnlockedBuiltinMembers': (61, 4), 'modules': (66, 40),
+        'constantAndUnlockedBuiltinMembers': (61, 4), 'globalBindings': (64, 4),
+        'modules': (66, 40),
     }
     LAYOUT_KINDS = ('record', 'instance', 'container', 'environment', 'closure',
                     'coroutine_frame', 'builtin_result', 'module_namespace')
@@ -658,6 +659,28 @@ class _CompiledProgramRecords:
             raise BunFormatError('AOT builtin-cell key has an invalid kind or ID')
         return dict(number=number, encoded=encoded,
                     kind=('object', 'getter', 'setter', 'value')[kind], builtin=builtin)
+
+    def global_binding(self, number):
+        """Decode one retained global name and its lookup/store flags.
+
+        ProgramTables.globalBindings contains names, independently of the
+        current 24-byte GlobalBinding cache records in an Instance.
+        """
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT global-binding ABI identity')
+        count = self.table_count('globalBindings')
+        if count != self.instance_layout()['number_of_global_bindings']:
+            raise BunFormatError('AOT global-binding names do not match the instance row count')
+        self._index(number, count, 'global binding')
+        encoded = self._u32(self.table('globalBindings'), number * 4, 'global binding')
+        name_number = encoded & 0x0fffffff
+        kind = self.identifier_kind(name_number)
+        return dict(number=number, encoded=encoded, name_number=name_number,
+                    name=self.string_header(name_number), identifier_kind=kind,
+                    sees_script_bindings=bool(encoded & (1 << 31)),
+                    stored_by_name=bool(encoded & (1 << 30)),
+                    for_typeof=bool(encoded & (1 << 29)),
+                    stored_through_binding=bool(encoded & (1 << 28)))
 
     def builtin_member_policy(self):
         """Return the four retained policy groups, preserving their own ordering.

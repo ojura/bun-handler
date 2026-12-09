@@ -343,6 +343,13 @@ converts a native index-of-site-answers displacement using the image's recorded
 instance sizes. `instance_layout()` exposes the corresponding region offsets.
 It also exposes the exact global-binding record count and 24-byte record size,
 so a binding selector need not treat page-alignment padding as additional rows.
+`global_binding(number)` joins that row number to the retained identifier,
+materialized label, identifier kind and four lookup/store flags. It checks the
+whole name table and its exact agreement with the instance count. The format
+and flag meanings follow
+[`AOTOperationData.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/runtime/AOTOperationData.h)
+and [`AOTGlobalBindings.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/runtime/AOTGlobalBindings.h).
+The current binding value and cache state remain instance observations.
 `recorded_options()` decodes the retained compilation options, including the
 `inspector` and `replaced_builtins` admission flags read by `Instance::options()`.
 `native_array_layout()` exposes the checked cell header, dense boxed indexing modes,

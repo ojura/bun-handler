@@ -5,10 +5,11 @@ import unittest
 import bun_handler as h
 
 
-def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), identifiers=(), other_identifiers=(), slot_handlers=(), compiler_identity=bytes(16), closure_count=2, constant_words=(), listed_words=(), placed_constants=0):
+def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), identifiers=(), other_identifiers=(), slot_handlers=(), compiler_identity=bytes(16), closure_count=2, constant_words=(), listed_words=(), placed_constants=0, global_bindings=()):
     sections = {name: b'' for name in h._CompiledProgramRecords.SECTION_NAMES}
     program = bytearray(1600)
     struct.pack_into('<II', program, 0, 0x44505943, 0)
+    struct.pack_into('<I', program, 16, len(global_bindings))
     struct.pack_into('<I', program, 20, len(sites))
     struct.pack_into('<IIIIIII', program, 28, 2, 2, 6, 0, 0, 0, 2)
     struct.pack_into('<III', program, 56, 10, 10 + closure_count, 10)
@@ -34,6 +35,7 @@ def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), 
     table('functionRecordNumbers', 1040 if closure_count == 2 else 1450, bytes(10 + closure_count))
     table('sourceFunctions', 1052, struct.pack('<IIII', 0, 0x80000002, 1, 4))
     table('data', 1072, struct.pack('<QQ', 6, 7))
+    table('globalBindings', 1500, struct.pack(f'<{len(global_bindings)}I', *global_bindings))
     sections['ProgramTables'] = program
     if compact:
         sections['Functions'] = struct.pack('<IIIHHIII', 0, 1, 2, 0, 0, 0xfffffffe, 0, 0) + b'\x0a\0\0\0'
@@ -382,6 +384,53 @@ class AotRecordTests(unittest.TestCase):
                 records.identifier_kind(number)
         with self.assertRaises(NotImplementedError):
             self.records().identifier_kind(0)
+
+    def test_global_binding_names_and_four_flags_are_separate(self):
+        words = tuple((flags << 28) | 1 for flags in range(16))
+        data, _ = image_fixture(text='parseFloat', identifiers=(0, 0), global_bindings=words,
+                                compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        records = self.records(data)
+        for flags, word in enumerate(words):
+            with self.subTest(flags=flags):
+                row = records.global_binding(flags)
+                self.assertEqual(row, dict(number=flags, encoded=word, name_number=1,
+                    name='parseFloat', identifier_kind='text',
+                    sees_script_bindings=bool(flags & 8), stored_by_name=bool(flags & 4),
+                    for_typeof=bool(flags & 2), stored_through_binding=bool(flags & 1)))
+        for number in (True, 1.0, -1, 16):
+            with self.subTest(number=number), self.assertRaises(h.BunFormatError):
+                records.global_binding(number)
+
+    def test_global_binding_labels_preserve_identifier_kind(self):
+        for kind in range(7):
+            data, _ = image_fixture(text='Number', identifiers=(0, kind), global_bindings=(1,),
+                                    compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+            records = self.records(data)
+            row = records.global_binding(0)
+            self.assertEqual(row['identifier_kind'], records.identifier_kind(1))
+            self.assertEqual(row['name'], 'Number')
+
+    def test_global_binding_name_count_references_and_table_extent_are_checked(self):
+        data, where = image_fixture(identifiers=(0, 0), other_identifiers=((1, 2),),
+            global_bindings=(1,), compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        program = where['program']
+        index = h._CompiledProgramRecords.TABLES['globalBindings'][0]
+        mutations = ((program + 16, '<I', 0), (program + 16, '<I', 2),
+                     (program + where['tables']['globalBindings'], '<I', 2),
+                     (program + where['tables']['globalBindings'], '<I', 0x0fffffff),
+                     (program + 68 + index * 8, '<I', 68),
+                     (program + 68 + index * 8, '<II', 1598, 1),
+                     (program + 68 + index * 8 + 4, '<I', 0xffffffff))
+        for offset, fmt, *values in mutations:
+            with self.subTest(offset=offset, values=values), self.assertRaises(h.BunFormatError):
+                self.records(change(data, offset, fmt, *values)).global_binding(0)
+        with self.assertRaises(NotImplementedError):
+            self.records().global_binding(0)
+        with self.assertRaises(NotImplementedError):
+            self.records(change(data, 93, '<B', 1)).global_binding(0)
+        bad_kind = change(data, where['sections']['Identifiers'] + 1, '<B', 7)
+        with self.assertRaises(h.BunFormatError):
+            self.records(bad_kind).global_binding(0)
 
     def test_identifier_count_excludes_padding_and_other_identifier_records(self):
         data, _ = image_fixture(identifiers=(0, 1), other_identifiers=((1, 2),),
