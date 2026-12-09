@@ -121,7 +121,8 @@ class PrologueTests(unittest.TestCase):
         self.assertEqual(r.prologue_checks(0)[0]['call_offset'], 19)
         with self.assertRaises(h.BunFormatError):
             records(symbols(flags=12, frame_map=(0, 1))).prologue_checks(0)
-        for frames in ((128,), (255,) * 10, (128,) * 9 + (2,)):
+        for frames in ((128,), (255,) * 10, (128,) * 9 + (2,),
+                       (128, 0), (1, 128, 0), (128, 128, 0)):
             with self.subTest(frames=frames), self.assertRaises(h.BunFormatError):
                 records(symbols(frames=frames)).prologue_checks(0)
 

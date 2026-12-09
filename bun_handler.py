@@ -1365,6 +1365,8 @@ class _CompiledProgramRecords:
                 if shift >= 64:
                     raise BunFormatError('AOT frame-change varint is unterminated')
             else:
+                if shift and not byte:
+                    raise BunFormatError('AOT frame-change varint is not canonical')
                 shift = 0
         if shift:
             raise BunFormatError('AOT frame-change byte list ends inside a varint')
