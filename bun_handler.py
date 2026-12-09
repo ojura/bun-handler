@@ -135,6 +135,116 @@ class BunFormatError(Exception):
     """The binary is not a supported, well-formed Bun .bun-section image."""
 
 
+class _AotSideTableReader:
+    """Bounded prefix-symbol reader for the checked SideTables ABI."""
+
+    CODE_COUNT = 38
+    DIRECTORY_SIZE = (CODE_COUNT + 1) * 4
+    SHORT_BITS = {3: 9, 14: 9, 17: 9, 23: 9, 24: 9, 27: 9, 28: 9,
+                  29: 9, 30: 9, 33: 10, 35: 10}
+
+    def __init__(self, records, begin, end):
+        self.records = records
+        self.data = records.section('SideTables')
+        records._slice(self.data, 0, self.DIRECTORY_SIZE + 8, 'side-table directory')
+        places = records._unpack('<39I', self.data, 0, 'side-table code places')
+        self.places = tuple(word >> 6 for word in places)
+        self.widths = tuple(64 - (word & 63) for word in places[:-1])
+        if (self.places[0] != self.DIRECTORY_SIZE or places[-1] & 63 != 63
+                or any(a >= b for a, b in zip(self.places, self.places[1:]))
+                or self.places[-1] > len(self.data) - 8
+                or bytes(self.data[-8:]) != bytes([255]) * 8
+                or any(not 1 <= bits <= self.SHORT_BITS.get(index, 7)
+                       for index, bits in enumerate(self.widths))):
+            raise BunFormatError('AOT side-table prefix directory is invalid')
+        if (type(begin) is not int or type(end) is not int
+                or not self.places[-1] <= begin < end <= len(self.data) - 8):
+            raise BunFormatError('AOT function side-table stream is outside its data')
+        self.position, self.end = begin * 8, end * 8
+        self.tables = getattr(records, '_side_prefix_tables', None)
+        if self.tables is None:
+            self.tables = records._side_prefix_tables = {}
+
+    def _table(self, kind):
+        if kind in self.tables:
+            return self.tables[kind]
+        start, end = self.places[kind:kind + 2]
+        bits = self.widths[kind]
+        short_size = 2 << bits
+        self.records._slice(self.data, start, short_size + 19, 'side-table prefix code')
+        if start + short_size + 19 > end:
+            raise BunFormatError('AOT side-table prefix code overlaps another code')
+        first_long, short_count = self.records._unpack('<HH', self.data,
+            start + short_size, 'side-table long-word header')
+        counts = tuple(self.data[start + short_size + 4:start + short_size + 19])
+        if sum(counts) > 256 or start + short_size + 19 + sum(counts) != end:
+            raise BunFormatError('AOT side-table prefix alphabet has invalid extent')
+        symbols = bytes(self.data[start + short_size + 19:end])
+        if len(set(symbols)) != len(symbols):
+            raise BunFormatError('AOT side-table prefix alphabet repeats a symbol')
+        short = [0] * (1 << bits)
+        table, word, consumed = {}, 0, 0
+        expected_first, expected_short = 0, 0
+        for length, count in enumerate(counts, 1):
+            word <<= 1
+            # The all-ones prefix belongs to the end marker, never a byte.
+            if word + count >= 1 << length:
+                raise BunFormatError('AOT side-table prefix code consumes the end marker')
+            values = symbols[consumed:consumed + count]
+            if tuple(values) != tuple(sorted(values)):
+                raise BunFormatError('AOT side-table prefix symbols are not canonical')
+            for value in values:
+                table[length, word] = value
+                if length <= bits:
+                    at = word << (bits - length)
+                    short[at:at + (1 << (bits - length))] = [length << 8 | value] * (1 << (bits - length))
+                word += 1
+            consumed += count
+            if length == bits:
+                expected_first, expected_short = word << 1, consumed
+        if (first_long, short_count) != (expected_first, expected_short):
+            raise BunFormatError('AOT side-table long-word header is inconsistent')
+        actual = self.records._unpack('<' + str(len(short)) + 'H', self.data,
+                                      start, 'side-table short words')
+        if actual != tuple(short):
+            raise BunFormatError('AOT side-table short-word lookup is inconsistent')
+        self.tables[kind] = table
+        return table
+
+    def next(self, kind):
+        table = self._table(kind)
+        word = 0
+        for length in range(1, 16):
+            if self.position >= self.end:
+                raise BunFormatError('AOT function side-table stream is truncated')
+            byte, bit = divmod(self.position, 8)
+            word = word << 1 | (self.data[byte] >> (7 - bit) & 1)
+            self.position += 1
+            value = table.get((length, word))
+            if value is not None:
+                return value
+        raise BunFormatError('AOT side-table stream reaches an invalid or end code')
+
+    def varint(self, first, continuation=37):
+        value = 0
+        for index in range(10):
+            byte = self.next(first if index == 0 else continuation)
+            if index == 9 and byte > 1:
+                raise BunFormatError('AOT side-table varint exceeds uint64')
+            value |= (byte & 127) << (7 * index)
+            if byte < 128:
+                if index and not byte:
+                    raise BunFormatError('AOT side-table varint is not canonical')
+                return value
+        raise BunFormatError('AOT side-table varint is unterminated')
+
+    def bounded_count(self, kind):
+        count = self.varint(kind)
+        if count > self.end - self.position:
+            raise BunFormatError('AOT side-table count exceeds its stream')
+        return count
+
+
 class _CompiledProgramRecords:
     """Checked, read-only records from the x86-64 JSC AOT image.
 
@@ -286,7 +396,7 @@ class _CompiledProgramRecords:
         'GetByValAndCache': 347, 'GetByValGeneric': 374, 'NewSet': 393, 'SetAdd': 399,
         # AOTRuntimeTable.h places this operation after 623 schema operations
         # and two reserved engine operations. It has no RuntimeOperation enum.
-        'LookupExceptionHandler': 625,
+        'LookupExceptionHandler': 625, 'BytesAllocatedAtPrologueCheck': 626,
         'NumberOfAnyValue': 439, 'StringOfAnyValue': 440,
         'ObjectDefineProperty': 470, 'ObjectCreate': 473,
         'PrepareBoundFunctionAllocation': 487, 'PrepareProxyAllocation': 488,
@@ -1220,6 +1330,72 @@ class _CompiledProgramRecords:
         self._functions = tuple(functions)
         self._function_starts = tuple(decoded_starts)
         return self._functions
+
+    def prologue_checks(self, function_index):
+        """Decode retained stack-poll call/resume pairs for one compiled function.
+
+        Offsets are relative to the compiled-code region; the relative fields
+        retain the exact Image::prologueCheckAt representation. Machine CALL
+        and resume instruction boundaries remain the consumer's responsibility.
+        """
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT prologue-check ABI identity')
+        self._index(function_index, self.function_count, 'compiled function')
+        functions = self.functions()
+        function = functions[function_index]
+        begin = function['side_table_offset']
+        section = self.section('SideTables')
+        if not hasattr(self, '_side_stream_ends'):
+            starts = sorted({row['side_table_offset'] for row in functions})
+            self._side_stream_ends = dict(zip(starts, starts[1:] + [len(section) - 8]))
+        reader = _AotSideTableReader(self, begin, self._side_stream_ends[begin])
+        flags = reader.next(0)
+        if flags & 64:
+            raise BunFormatError('AOT function side-table flags contain an unknown bit')
+        if not flags & 8:
+            return ()
+        changes = reader.bounded_count(1)
+        shift = 0
+        for index in range(changes):
+            byte = reader.next(2 if index == 0 else 3)
+            if shift == 63 and byte > 1:
+                raise BunFormatError('AOT frame-change varint exceeds uint64')
+            if byte & 128:
+                shift += 7
+                if shift >= 64:
+                    raise BunFormatError('AOT frame-change varint is unterminated')
+            else:
+                shift = 0
+        if shift:
+            raise BunFormatError('AOT frame-change byte list ends inside a varint')
+        if changes and reader.varint(4) >= 1 << 32:
+            raise BunFormatError('AOT frame number exceeds uint32')
+        if flags & 4:
+            start, count = reader.varint(5, 6), reader.varint(7)
+            words = len(self.section('FrameMaps')) // 4
+            if start > words or count > words - start:
+                raise BunFormatError('AOT frame-map range exceeds its section')
+        if flags & 128:
+            for _ in range(reader.bounded_count(37)):
+                reader.next(13)
+        head = reader.varint(14, 15)
+        if not head & 2:
+            return ()
+        count = reader.bounded_count(16)
+        size = function['end'] - function['start']
+        if not count or count > size // 5:
+            raise BunFormatError('AOT prologue-check count exceeds its function')
+        checks, previous_end = [], 0
+        for _ in range(count):
+            call, resume = reader.varint(17, 18), reader.varint(19)
+            if call < previous_end or call + 5 > size or resume >= size:
+                raise BunFormatError('AOT prologue call/resume pair exceeds or overlaps its function')
+            previous_end = call + 5
+            checks.append(dict(function_index=function_index,
+                call_offset=call, resume_offset=resume,
+                call_code_offset=function['start'] + call,
+                resume_code_offset=function['start'] + resume))
+        return tuple(checks)
 
     def function_at_code_offset(self, offset):
         self._index(offset, len(self.code), 'code offset')

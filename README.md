@@ -284,6 +284,19 @@ prefix count supplied by the consumer. `identifier_kind()` distinguishes public
 text keys from private names and symbols under the checked compiler ABI.
 `functions()` returns every compiled entry and its
 code interval. `stub_addresses()` returns recorded stub keys and code offsets.
+`prologue_checks(function_index)` reads each retained stack-poll call/resume pair
+from that function's bounded SideTables stream. It returns relative offsets and
+compiled-code offsets, preserving the compiled function index separately from
+its FunctionID. The decoder validates the prefix dictionary, variable-length
+integers, shared stream bounds, ordered nonoverlapping calls and resume extents.
+The caller checks the actual CALL and resume instruction boundaries. The format
+and runtime mapping follow
+[`AOTSideTableCodes.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/image/AOTSideTableCodes.h),
+[`AOTPrefixCode.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/image/AOTPrefixCode.h)
+and `AOTCallSiteTable.cpp::Image::prologueCheckAt`. This lookup requires the
+checked compiler ABI. `BytesAllocatedAtPrologueCheck` names the adjacent native
+runtime entry used by nonreturning prologue exits; its current arguments and
+frame behavior belong to the machine-code consumer.
 The explicit-address `BunImage.builtin_table_at(address)` view also exposes the
 retained `locked_objects` and `locked_members` ID lists and each row's decoded
 `flag_names`. Whole-object locking and member locking are separate facts; the
