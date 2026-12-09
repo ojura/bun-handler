@@ -328,7 +328,10 @@ class AotRecordTests(unittest.TestCase):
                              ('StringOfAnyValue', 0xdc0), ('StringImplsAreEqual', 0x10f0),
                              ('StringsAreEqual', 0x1188), ('RegExpTest', 0x1200),
                              ('RegExpTestBoxed', 0x1218), ('NewRegExpLiteral', 0x1250),
-                             ('SharedRegExpLiteral', 0x1258), ('CopyOfSharedRegExpLiteral', 0x1260)):
+                             ('SharedRegExpLiteral', 0x1258), ('CopyOfSharedRegExpLiteral', 0x1260),
+                             ('Flatten', 0x328), ('StringFindCharacter8', 0x1080),
+                             ('StringFind8', 0x10c0), ('StringReplaceRegExpString', 0x12b0),
+                             ('StringReplaceRegExpWithFunction', 0x12c0)):
             self.assertEqual(r.runtime_operation_offset(name), offset)
             with self.assertRaises(NotImplementedError):
                 self.records().runtime_operation_offset(name)

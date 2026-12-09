@@ -276,7 +276,7 @@ class _CompiledProgramRecords:
     _X64_SCHEMA_IDENTITY = bytes.fromhex('559e71cb5d1f566d49366b11da2b22ce')
     _RUNTIME_OPERATIONS = {
         'SetLiteralPrototype': 20, 'AllocateSlow': 41, 'CopyDataProperties': 48, 'CopyObject': 49,
-        'NewClosureSlow': 53, 'ToString': 146, 'ToBoolean': 147,
+        'NewClosureSlow': 53, 'Flatten': 101, 'ToString': 146, 'ToBoolean': 147,
         'GetPropertyEnumerator': 194, 'EnumeratorNext': 195, 'BuiltinCell': 265, 'SingletonClosure': 273,
         'ThrowStackOverflowError': 242, 'PollBeforeEntering': 259,
         'GetById': 312, 'GetByIdAndCache': 321, 'FillSiteAnswers': 324,
@@ -286,10 +286,12 @@ class _CompiledProgramRecords:
         'LookupExceptionHandler': 625,
         'StringOfAnyValue': 440, 'ObjectDefineProperty': 470, 'ObjectCreate': 473,
         'PrepareBoundFunctionAllocation': 487, 'PrepareProxyAllocation': 488,
+        'StringFindCharacter8': 528, 'StringFind8': 536,
         'StringImplsAreEqual': 542, 'StringsAreEqual': 561, 'StringTrim': 562,
         'StringToLowerCase': 567, 'StringToUpperCase': 568,
         'RegExpTest': 576, 'RegExpTestBoxed': 579,
         'NewRegExpLiteral': 586, 'SharedRegExpLiteral': 587, 'CopyOfSharedRegExpLiteral': 588,
+        'StringReplaceRegExpString': 598, 'StringReplaceRegExpWithFunction': 600,
     }
     _STUB_FAMILIES = {
         0: 'CallOperation', 1: 'TailCallOperation', 2: 'CallOperationPreservingRegisters',
