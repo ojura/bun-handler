@@ -315,6 +315,13 @@ wrapper, so module IDs are not required to be unique. Asset bytes remain readabl
 through the file table. Synthetic fixtures cover ELF and PE, both module-record
 sizes and wrapper sizes, malformed records and rejected editing operations.
 
+`closure_request()` decodes the allocation/capture request passed to
+`NewClosureSlow`, including slim/full closure kind, closure number and capture
+count. It follows
+[`AOTConvention.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/stubs/AOTConvention.h)
+under the same ABI guard. Reserved bits, out-of-range closure numbers and
+unsupported capture counts are rejected.
+
 ## Repairing other tools' output
 
 - `extract` and `modules` read a binary rebuilt by tweakcc's full serializer

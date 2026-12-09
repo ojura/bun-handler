@@ -213,6 +213,21 @@ class AotRecordTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             r.runtime_operation_offset('UndecodedOperation')
 
+    def test_closure_request_flags_and_capture_limits(self):
+        with self.assertRaises(NotImplementedError):
+            self.records().closure_request(0x80000000)
+        data, _ = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        r = self.records(data)
+        self.assertEqual(r.closure_request(0x100000080000001),
+                         dict(closure_number=1, captures=1, slim=True, executable=0, allocation=0))
+        self.assertEqual(r.closure_request((2 << 56) | (17 << 24) | (4 << 32))['allocation'], 4)
+        self.assertEqual(r.closure_request((8 << 56) | (1 << 24) | (1 << 31))['captures'], 8)
+        bad = ((9 << 56) | (1 << 31), (3 << 56), 1 << 22, 1 << 61,
+               (1 << 31) | (1 << 32), (1 << 31) | (2 << 24), 2)
+        for request in bad:
+            with self.subTest(request=request), self.assertRaises(h.BunFormatError):
+                r.closure_request(request)
+
     def test_stub_key_fields_and_nonreturning_identity(self):
         data, _ = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
         r = self.records(data)

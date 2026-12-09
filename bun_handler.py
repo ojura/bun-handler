@@ -297,6 +297,24 @@ class _CompiledProgramRecords:
                     operand_register=(key >> 33 & 63) - 1 if key >> 33 & 63 else None,
                     immediate=key & 0xffffffff if key >> 32 & 1 else None)
 
+    def closure_request(self, request):
+        """Decode a checked ClosureRequest passed to NewClosureSlow."""
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT closure-request ABI identity')
+        self._index(request, 1 << 64, 'closure request')
+        number = request & ((1 << 22) - 1)
+        slim = bool(request & (1 << 31))
+        executable = request >> 24 & 127
+        allocation = request >> 32 & 0xffffff
+        count = request >> 56 & 31
+        if request & ((3 << 22) | (7 << 61)) or count > (8 if slim else 2):
+            raise BunFormatError('AOT closure request has invalid flags or capture count')
+        if slim and (executable > 1 or allocation):
+            raise BunFormatError('AOT slim-closure request has invalid kind or allocation')
+        self._index(number, self.closure_end - self.closure_first, 'closure request number')
+        return dict(closure_number=number, captures=count, slim=slim,
+                    executable=executable, allocation=allocation)
+
     def runtime_operation_offset(self, name):
         """Return a known operation's runtime-table byte offset for this ABI."""
         if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
