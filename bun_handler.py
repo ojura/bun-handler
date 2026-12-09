@@ -279,7 +279,7 @@ class _CompiledProgramRecords:
         'NewClosureSlow': 53, 'NewArrayAtReviewedSite': 62, 'AppendMembers': 70,
         'ReserveArrayCapacity': 73, 'GrowFilledArray': 74,
         'Flatten': 101, 'ToString': 146, 'ToBoolean': 147,
-        'GetPropertyEnumerator': 194, 'EnumeratorNext': 195, 'BuiltinCell': 265, 'SingletonClosure': 273,
+        'MulNumberAndValueAsNumber': 187, 'GetPropertyEnumerator': 194, 'EnumeratorNext': 195, 'BuiltinCell': 265, 'SingletonClosure': 273,
         'ThrowStackOverflowError': 242, 'PollBeforeEntering': 259,
         'GetById': 312, 'GetByIdAndCache': 321, 'FillSiteAnswers': 324,
         'GetGlobalBinding': 340, 'GetGlobalObjectBinding': 341,
