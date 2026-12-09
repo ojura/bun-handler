@@ -283,7 +283,7 @@ class _CompiledProgramRecords:
         # AOTRuntimeTable.h places this operation after 623 schema operations
         # and two reserved engine operations. It has no RuntimeOperation enum.
         'LookupExceptionHandler': 625,
-        'ObjectDefineProperty': 470, 'ObjectCreate': 473,
+        'StringOfAnyValue': 440, 'ObjectDefineProperty': 470, 'ObjectCreate': 473,
         'PrepareBoundFunctionAllocation': 487, 'PrepareProxyAllocation': 488, 'StringTrim': 562,
         'StringToLowerCase': 567, 'StringToUpperCase': 568,
     }

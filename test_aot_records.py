@@ -232,8 +232,11 @@ class AotRecordTests(unittest.TestCase):
                              ('GetByValAndCache', 0xad8), ('GetByValGeneric', 0xbb0),
                              ('LookupExceptionHandler', 0x1388), ('SingletonClosure', 0x888),
                              ('PrepareBoundFunctionAllocation', 0xf38), ('GetById', 0x9c0),
-                             ('GetByIdAndCache', 0xa08), ('FillSiteAnswers', 0xa20)):
+                             ('GetByIdAndCache', 0xa08), ('FillSiteAnswers', 0xa20),
+                             ('StringOfAnyValue', 0xdc0)):
             self.assertEqual(r.runtime_operation_offset(name), offset)
+            with self.assertRaises(NotImplementedError):
+                self.records().runtime_operation_offset(name)
         with self.assertRaises(NotImplementedError):
             r.runtime_operation_offset('UndecodedOperation')
 
