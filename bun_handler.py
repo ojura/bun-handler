@@ -304,6 +304,47 @@ class _CompiledProgramRecords:
                     operand_register=(key >> 33 & 63) - 1 if key >> 33 & 63 else None,
                     immediate=key & 0xffffffff if key >> 32 & 1 else None)
 
+    _SLOT_HANDLER_TABLES = (
+        'ReadById', 'ReadByIdPacked', 'ReadByIdInStubFrame', 'ReadByIdPackedInStubFrame',
+        'ReadByVal', 'StoreStrictById', 'StoreStrictByIdPacked', 'StoreStrictByVal',
+        'StoreSloppyById', 'StoreSloppyByIdPacked', 'StoreSloppyByVal',
+        'DefineById', 'DefineByIdPacked', 'DefineByVal',
+    )
+    _SLOT_HANDLER_KINDS = (
+        'Empty', 'Value', 'FarValue', 'Absent', 'Getter', 'Setter', 'CustomGetter', 'CustomSetter',
+        'Field', 'FieldGetter', 'FieldCreation', 'FieldOrInherited', 'FieldOrInheritedAccessor',
+        'InheritedField', 'FieldOrInheritedField', 'Variable', 'ExtraProperty', 'ExtraGetter',
+        'ExtraSetter', 'ExtraPropertyAddition', 'Transition', 'ArrayLength', 'TypedArrayLength',
+        'StringLength', 'ClosureLength', 'ClosureName', 'Constant', 'Uncacheable',
+    )
+
+    def _slot_handler_index(self, table, kind=None):
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT slot-handler ABI identity')
+        if table not in self._SLOT_HANDLER_TABLES or kind is not None and kind not in self._SLOT_HANDLER_KINDS:
+            raise NotImplementedError('unsupported AOT slot-handler table or kind')
+        return self._SLOT_HANDLER_TABLES.index(table) * 28 + (self._SLOT_HANDLER_KINDS.index(kind) if kind is not None else 0)
+
+    def slot_handler_instance_offset(self, table, kind=None):
+        """Return the checked instance pointer-table offset, or one named entry."""
+        return 0x278 + self._slot_handler_index(table, kind) * 8
+
+    def slot_handler(self, table, kind):
+        """Return the retained code offset, or None for an absent slot stub.
+
+        AOTImageBuilder serializes fourteen slot tables followed by eight answer
+        tables, each with the 28 Slot::Kind values through Uncacheable. Removal
+        kinds have no entries here. The absent sentinel is UINT32_MAX, not zero.
+        """
+        index = self._slot_handler_index(table, kind)
+        section = self.section('SlotHandlers')
+        if len(section) != (14 + 8) * 28 * 4:
+            raise BunFormatError('AOT slot-handler section has an invalid table extent')
+        offsets = tuple(value for value, in struct.iter_unpack('<I', section))
+        if any(value != 0xffffffff and value >= len(self.code) for value in offsets):
+            raise BunFormatError('AOT slot-handler code offset is outside machine code')
+        return None if offsets[index] == 0xffffffff else offsets[index]
+
     def builtin_cell(self, number):
         """Decode an index in ProgramTables.builtinCells, not a builtin ID."""
         if self.compiler_identity != self._X64_SCHEMA_IDENTITY:

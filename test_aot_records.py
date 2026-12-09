@@ -5,7 +5,7 @@ import unittest
 import bun_handler as h
 
 
-def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), compiler_identity=bytes(16)):
+def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), slot_handlers=(), compiler_identity=bytes(16)):
     sections = {name: b'' for name in h._CompiledProgramRecords.SECTION_NAMES}
     program = bytearray(1600)
     struct.pack_into('<II', program, 0, 0x44505943, 0)
@@ -49,6 +49,7 @@ def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), 
     raw = text.encode('utf-16-le')
     sections['Text'] = raw
     sections['NamesOfSites'] = struct.pack(f'<{len(sites)}H', *sites)
+    sections['SlotHandlers'] = struct.pack(f'<{len(slot_handlers)}I', *slot_handlers)
     sections['StringHeaders'] = bytes(48)
     out = bytearray(576)
     out[:8] = h.BUN_COMPILED_PROGRAM_MAGIC
@@ -230,6 +231,38 @@ class AotRecordTests(unittest.TestCase):
             self.assertEqual(r.runtime_operation_offset(name), offset)
         with self.assertRaises(NotImplementedError):
             r.runtime_operation_offset('UndecodedOperation')
+
+    def test_slot_handler_table_identity_absence_and_instance_offsets(self):
+        slots = [0xffffffff] * (22 * 28)
+        slots[4 * 28 + 8] = 16
+        slots[0] = 0
+        data, _ = image_fixture(slot_handlers=slots, compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        r = self.records(data)
+        self.assertEqual(r.slot_handler('ReadByVal', 'Field'), 16)
+        self.assertEqual(r.slot_handler('ReadById', 'Empty'), 0)
+        self.assertIsNone(r.slot_handler('ReadByVal', 'Getter'))
+        self.assertEqual(r.slot_handler_instance_offset('ReadByVal'), 0x5f8)
+        self.assertEqual(r.slot_handler_instance_offset('ReadByVal', 'Field'), 0x638)
+        for table, kind in (('ReadByValue', 'Field'), ('ReadByVal', 'Removal')):
+            with self.assertRaises(NotImplementedError):
+                r.slot_handler(table, kind)
+        with self.assertRaises(NotImplementedError):
+            self.records().slot_handler('ReadByVal', 'Field')
+        with self.assertRaises(NotImplementedError):
+            self.records().slot_handler_instance_offset('ReadByVal')
+
+    def test_slot_handler_extents_and_all_targets_are_checked(self):
+        identity = h._CompiledProgramRecords._X64_SCHEMA_IDENTITY
+        for length in (0, 22 * 28 - 1, 22 * 28 + 1):
+            data, _ = image_fixture(slot_handlers=[0xffffffff] * length, compiler_identity=identity)
+            with self.subTest(length=length), self.assertRaises(h.BunFormatError):
+                self.records(data).slot_handler('ReadByVal', 'Field')
+        for index in (4 * 28 + 8, 22 * 28 - 1):
+            slots = [0xffffffff] * (22 * 28)
+            slots[index] = 64
+            data, _ = image_fixture(slot_handlers=slots, compiler_identity=identity)
+            with self.subTest(index=index), self.assertRaises(h.BunFormatError):
+                self.records(data).slot_handler('ReadByVal', 'Field')
 
     def test_closure_request_flags_and_capture_limits(self):
         with self.assertRaises(NotImplementedError):
