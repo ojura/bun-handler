@@ -525,7 +525,7 @@ class AotRecordTests(unittest.TestCase):
         data, _ = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
         layout = self.records(data).native_string_layout()
         self.assertEqual(layout, dict(size=24, refcount_offset=0, length_offset=4, data_offset=8,
-                         flags_offset=16, flag_is_static=1, flag_is_8bit=4,
+                         flags_offset=16, refcount_flag_is_static=1, flag_is_8bit=4,
                          flag_is_atom=16, flag_is_symbol=32, flag_is_in_image=128,
                          max_length=0x7fffffff))
         self.assertFalse(layout['flag_is_atom'] & layout['flag_is_symbol'])
