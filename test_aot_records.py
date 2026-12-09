@@ -60,9 +60,10 @@ def image_fixture(*, compact=True, wide_starts=False, text='setting'):
         data = sections[name]
         struct.pack_into('<II', out, 112 + index * 8, len(out), len(data))
         out.extend(data)
-    out.extend(bytes(-len(out) % 16))
+    out.extend(bytes(-len(out) % 16384))
     code_offset = len(out)
     out.extend(bytes(range(64)))
+    out.extend(bytes(-len(out) % 16384))
     struct.pack_into('<QQQQ', out, 32, len(out), code_offset, 64, 0x100000)
     struct.pack_into('<IIQII', out, offsets['StringHeaders'] + 24,
         1, len(raw) // 2, 0x100000 + offsets['Text'], 0x80, 0)
@@ -141,6 +142,31 @@ class AotRecordTests(unittest.TestCase):
         data = change(self.data, second, '<I', self.where['sections']['Functions'])
         with self.assertRaisesRegex(h.BunFormatError, 'overlap'):
             self.records(data)
+
+    def test_code_header_boundary_nonempty_and_page_alignment(self):
+        offset = struct.unpack_from('<Q', self.data, 40)[0]
+        for at, value in ((40, 0), (40, 128), (40, 368), (40, offset + 16),
+                          (48, 0), (48, 1 << 32), (64, 1), (64, 16384)):
+            with self.subTest(at=at, value=value), self.assertRaises(h.BunFormatError):
+                self.records(change(self.data, at, '<Q', value))
+        # An empty section still has to follow its predecessor and remain
+        # before the code boundary, just as in the engine's section walker.
+        for value in (0, offset + 16):
+            with self.subTest(empty_offset=value), self.assertRaises(h.BunFormatError):
+                self.records(change(self.data, 112 + 3 * 8, '<I', value))
+        unaligned = change(self.data[:-1], 32, '<Q', len(self.data) - 1)
+        with self.assertRaises(h.BunFormatError):
+            self.records(unaligned)
+
+    def test_program_tables_may_share_identical_payloads(self):
+        data = bytearray(self.data)
+        payload = self.where['tables']['data']
+        for name in ('returnedCaptures', 'keyedLookups'):
+            index, _ = h._CompiledProgramRecords.TABLES[name]
+            struct.pack_into('<II', data, self.where['program'] + 68 + index * 8, payload, 2)
+        r = self.records(data)
+        self.assertEqual(bytes(r.table('returnedCaptures')), bytes(r.table('keyedLookups')))
+        self.assertEqual(bytes(r.table('data')), bytes(r.table('keyedLookups')))
 
     def test_bad_program_table_bounds(self):
         directory = self.where['program'] + 68 + 5 * 8

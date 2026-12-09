@@ -269,6 +269,16 @@ code interval. `stub_addresses()` returns recorded stub keys and code offsets.
 The exposed code, sections and table bytes are immutable. These records support
 static analysis; application-level parser semantics remain the consumer's task.
 
+The code region must be nonempty and begin after the ordered image sections,
+at a 16 KiB page boundary. Image size and executable size obey the same page
+alignment; every section, including an empty one, has an ordered, aligned
+offset before the code region. These rules follow
+[`AOTImage.cpp`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/image/AOTImage.cpp).
+Program-table payloads are individually bounded and may alias: the compiler's
+[`AOTTableParts.cpp`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/image/AOTTableParts.cpp)
+shares identical bytes when appending tables. Their offsets cannot point into
+the program-table directory.
+
 `can_handle()` returns false for compiled-program graphs because it tests
 source patchability. `source_modules()`, `read_source()`, every JavaScript
 extraction API, repacking, compaction and tweakcc recovery refuse these graphs

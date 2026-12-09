@@ -205,23 +205,26 @@ class _CompiledProgramRecords:
             '<QQQQ', self.image, 32, 'image ranges')
         if size != len(self.image):
             raise BunFormatError('AOT image size does not match its graph descriptor')
+        # AOTImage.cpp::hasWellFormedTables and Image::check require a
+        # page-aligned image/code boundary and nonempty code. The supported
+        # x86-64 image page is 16 KiB (AOTImageFormat.h::imagePageSize).
+        executable_size = self._unpack('<Q', self.image, 64, 'executable size')[0]
+        if (size % 16384 or code_offset < 380 or code_offset % 16384
+                or not 0 < code_size <= 0xffffffff or executable_size % 16384
+                or executable_size > code_size):
+            raise BunFormatError('AOT machine code has an invalid offset, size, or alignment')
         self.code = self._slice(self.image, code_offset, code_size, 'machine code')
         self.code_offset = code_offset
         self._sections = {}
         self._section_offsets = {}
-        extents = [(code_offset, code_offset + code_size, 'machine code')]
+        previous_end = 380
         for index, name in enumerate(self.SECTION_NAMES):
             offset, length = self._unpack('<II', self.image, 112 + index * 8, name)
-            if length and (offset < 380 or offset % 16):
-                raise BunFormatError(f'AOT {name} has an invalid section offset')
+            if offset < previous_end or offset % 16 or offset + length > code_offset:
+                raise BunFormatError(f'AOT {name} has an invalid or overlapping section offset')
             self._sections[name] = self._slice(self.image, offset, length, name)
             self._section_offsets[name] = offset
-            if length:
-                extents.append((offset, offset + length, name))
-        extents.sort()
-        for before, after in zip(extents, extents[1:]):
-            if before[1] > after[0]:
-                raise BunFormatError(f'AOT sections {before[2]} and {after[2]} overlap')
+            previous_end = offset + length
         self.function_count = self._u32(self.image, 328, 'function count')
         self._program = self.section('ProgramTables')
         self._slice(self._program, 0, 68 + 103 * 8, 'program table directory')
@@ -240,6 +243,8 @@ class _CompiledProgramRecords:
         if len(self.section('ClosureWords')) != (self.closure_end - self.omitted_closure_words) * 8:
             raise BunFormatError('AOT closure words do not match the recorded range')
         self._tables = {}
+        # TablePart::append and writeTable share byte-identical payloads.
+        # Requested program tables may alias, unlike top-level image sections.
         for name, (index, width) in self.TABLES.items():
             offset, count = self._unpack('<II', self._program, 68 + index * 8, name)
             if count and offset < 68 + 103 * 8:
