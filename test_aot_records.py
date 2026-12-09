@@ -320,7 +320,8 @@ class AotRecordTests(unittest.TestCase):
         self.assertEqual(r.runtime_operation_offset('CopyObject'), 0x188)
         self.assertEqual(r.runtime_operation_offset('StringToLowerCase'), 0x11b8)
         for name, offset in (('SetLiteralPrototype', 0xa0), ('ObjectCreate', 0xec8),
-                             ('ThrowStackOverflowError', 0x790), ('PollBeforeEntering', 0x818),
+                             ('BarrierSlow', 0x1b8), ('ThrowStackOverflowError', 0x790),
+                             ('PollBeforeEntering', 0x818), ('PollAtPrologue', 0x820),
                              ('GetByValAndCache', 0xad8), ('GetByValGeneric', 0xbb0),
                              ('LookupExceptionHandler', 0x1388), ('SingletonClosure', 0x888),
                              ('PrepareBoundFunctionAllocation', 0xf38), ('GetById', 0x9c0),
