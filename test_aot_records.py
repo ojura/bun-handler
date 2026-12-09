@@ -101,6 +101,20 @@ class AotRecordTests(unittest.TestCase):
         with self.assertRaises(h.BunFormatError):
             r.closure(10)
 
+    def test_field_birth_flags_and_property_attributes_are_separate(self):
+        at = self.where['program'] + 960
+        for birth in (0, 1, 0xa5, 0xff):
+            for attributes in (0, 2, 4, 8, 16, 30):
+                with self.subTest(birth=birth, attributes=attributes):
+                    # Other low flags and the retained type bit are outside
+                    # FieldData::attributes(), even when every one is set.
+                    flags = (attributes << 10) | 0x87ff
+                    data = change(self.data, at, '<IH', 1 | (birth << 24), flags)
+                    field = self.records(data).record_layout(1)['fields'][0]
+                    self.assertEqual(field['birth_flags'], birth)
+                    self.assertEqual(field['attributes'], attributes)
+                    self.assertEqual(field['flags'], flags)
+
     def test_compact_and_full_function_lists_and_wide_starts(self):
         for compact in (True, False):
             for wide in (True, False):
@@ -208,6 +222,7 @@ class AotRecordTests(unittest.TestCase):
             r.instance_layout()
         data, _ = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
         r = self.records(data)
+        self.assertEqual(r.instance_layout()['slim_closure_headers'], (0x40, 0x48))
         self.assertEqual(r.runtime_operation_offset('CopyObject'), 0x188)
         self.assertEqual(r.runtime_operation_offset('StringToLowerCase'), 0x11b8)
         with self.assertRaises(NotImplementedError):

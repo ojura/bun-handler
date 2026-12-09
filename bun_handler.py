@@ -382,7 +382,7 @@ class _CompiledProgramRecords:
         site_base = method_base + up(methods, 16384)
         indices = up(site_base + sites * 16, 16384)
         return dict(statics=-(1024 * 1024 + up(max(statics, 1), 65536)), string_cells=384 * 1024,
-                    builtin_cells_pointer=-24,
+                    builtin_cells_pointer=-24, slim_closure_headers=(0x40, 0x48),
                     global_bindings=global_base, method_table=method_base,
                     site_caches=site_base, site_answer_indices=indices,
                     number_of_sites=sites, end=up(indices + sites * 2, 16384))
@@ -478,7 +478,8 @@ class _CompiledProgramRecords:
             if representation == 0 and not field_flags & 2 and slot_offset + 8 > size:
                 raise BunFormatError('AOT inline field exceeds its allocated object')
             fields.append(dict(index=field_index, name=text, name_number=name,
-                attributes=name_and_flags >> 24, flags=field_flags,
+                birth_flags=name_and_flags >> 24,
+                attributes=(field_flags & 0x7800) >> 10, flags=field_flags,
                 type_number=type_number, offset=slot_offset,
                 representation=self.SLOT_NAMES[representation], slot=slot))
         return dict(shape=shape, index=index, kind=self.LAYOUT_KINDS[kind], size=size,
