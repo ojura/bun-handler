@@ -276,11 +276,13 @@ class _CompiledProgramRecords:
     _X64_SCHEMA_IDENTITY = bytes.fromhex('559e71cb5d1f566d49366b11da2b22ce')
     _RUNTIME_OPERATIONS = {
         'SetLiteralPrototype': 20, 'AllocateSlow': 41, 'CopyDataProperties': 48, 'CopyObject': 49,
-        'NewClosureSlow': 53, 'Flatten': 101, 'ToString': 146, 'ToBoolean': 147,
+        'NewClosureSlow': 53, 'NewArrayAtReviewedSite': 62, 'AppendMembers': 70,
+        'ReserveArrayCapacity': 73, 'GrowFilledArray': 74,
+        'Flatten': 101, 'ToString': 146, 'ToBoolean': 147,
         'GetPropertyEnumerator': 194, 'EnumeratorNext': 195, 'BuiltinCell': 265, 'SingletonClosure': 273,
         'ThrowStackOverflowError': 242, 'PollBeforeEntering': 259,
         'GetById': 312, 'GetByIdAndCache': 321, 'FillSiteAnswers': 324,
-        'GetByValAndCache': 347, 'GetByValGeneric': 374,
+        'GetByValAndCache': 347, 'GetByValGeneric': 374, 'NewSet': 393, 'SetAdd': 399,
         # AOTRuntimeTable.h places this operation after 623 schema operations
         # and two reserved engine operations. It has no RuntimeOperation enum.
         'LookupExceptionHandler': 625,
@@ -292,6 +294,7 @@ class _CompiledProgramRecords:
         'RegExpTest': 576, 'RegExpTestBoxed': 579,
         'NewRegExpLiteral': 586, 'SharedRegExpLiteral': 587, 'CopyOfSharedRegExpLiteral': 588,
         'StringReplaceRegExpString': 598, 'StringReplaceRegExpWithFunction': 600,
+        'StringSplitString': 601, 'StringSplitWithOwnStorage': 602,
     }
     _STUB_FAMILIES = {
         0: 'CallOperation', 1: 'TailCallOperation', 2: 'CallOperationPreservingRegisters',

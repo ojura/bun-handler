@@ -337,7 +337,11 @@ pristine flag and butterfly length fields. `instance_layout()` also identifies t
 256-entry single-character string cache separately from closure cells. These
 physical fields leave current object/storage identity to the caller.
 `runtime_operation_offset()` exposes the decoded runtime operation byte offsets
-used by allocation, conversion and property-definition helpers. The literal
+used by allocation, conversion and property-definition helpers. Selected Array
+allocation/growth, Set insertion and String splitting slots use the same ordered
+[base declarations](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/ir/schema/runtime-operations.def),
+[property declarations](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/ir/schema/runtime-property-operations.def)
+and builtin declarations. The literal
 RegExp creation slots follow the ordered [runtime builtin definitions](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/ir/schema/runtime-builtin-operations.def).
 Current callee and result semantics remain with the consumer. Instance ABI and
 runtime-operation lookups require the compiler compatibility identity retained
