@@ -332,6 +332,10 @@ It also exposes the exact global-binding record count and 24-byte record size,
 so a binding selector need not treat page-alignment padding as additional rows.
 `recorded_options()` decodes the retained compilation options, including the
 `inspector` and `replaced_builtins` admission flags read by `Instance::options()`.
+`native_array_layout()` exposes the checked cell header, dense boxed indexing modes,
+pristine flag and butterfly length fields. `instance_layout()` also identifies the
+256-entry single-character string cache separately from closure cells. These
+physical fields leave current object/storage identity to the caller.
 `runtime_operation_offset()` exposes the decoded runtime operation byte offsets
 used by allocation, conversion and property-definition helpers. Instance ABI and
 runtime-operation lookups require the compiler compatibility identity retained

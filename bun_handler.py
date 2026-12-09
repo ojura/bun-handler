@@ -296,7 +296,15 @@ class _CompiledProgramRecords:
         8: 'ThrowStackOverflow', 12: 'PollAtPrologue', 13: 'PollAtPrologueWithoutCollecting',
         14: 'PollAtLoop', 15: 'PollBeforeEntering', 18: 'AllocateCell',
         28: 'NewClosure', 38: 'ValueIsTruthy', 79: 'CallBoxedBuiltin',
-        82: 'CallMethodOfBuiltinClassAtSite', 145: 'CallValue', 146: 'CallValueWithoutThis',
+        80: 'CallMethodOfBuiltinClass', 81: 'TryCallMethodOfBuiltinClass',
+        82: 'CallMethodOfBuiltinClassAtSite', 83: 'CallFunctionOfBuiltinAtSite',
+        84: 'CallMethodOfBuiltinClassWithSharedPattern',
+        85: 'CallMethodOfBuiltinClassAtSiteWithSharedPattern',
+        86: 'CallMethodOfBuiltinClassByValue', 87: 'CallMethodOfProvenBuiltinClass',
+        88: 'CallMethodOfProvenBuiltinClassByValue', 89: 'CallMethodThatMayBeUnread',
+        90: 'CallMethodThatMayBeUnreadInTailPosition',
+        91: 'CallMethodOfAnyReceiverThatMayBeUnread', 92: 'ReadMethodAtSiteUnlessReceiverFindsIt',
+        145: 'CallValue', 146: 'CallValueWithoutThis',
         147: 'CallValueCell', 148: 'CallValueCellWithoutThis', 155: 'ConstructValue',
         167: 'CallHostFunction', 168: 'CallHostFunctionWithoutBoxedCall',
         175: 'CallInternalFunction', 227: 'CallMethodAtSite', 238: 'CallMethodById',
@@ -380,6 +388,24 @@ class _CompiledProgramRecords:
         if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
             raise NotImplementedError('unsupported AOT native-intrinsic ABI identity')
         return {'NoIntrinsic': 0, 'ParseIntIntrinsic': 185}[name]
+
+    def native_array_layout(self):
+        """Return checked JSArray header and dense indexed-storage fields.
+
+        JSCell/JSTypeInfo supply the current type and pristine flag. IndexingType
+        distinguishes dense boxed values from doubles or sparse array storage;
+        Butterfly/IndexingHeader place the two lengths before the first element.
+        A consumer must establish the current cell, storage and element values.
+        """
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT native-array ABI identity')
+        return dict(header_size=16, structure_id_offset=0, indexing_type_offset=4,
+                    type_offset=5, type_info_flags_offset=6, array_type=0x30,
+                    flag_is_pristine=0x40, flag_is_array=1, flag_copy_on_write=0x10,
+                    indexing_shape_mask=0x0e, indexing_mode_mask=0x1f,
+                    contiguous_shape=8, butterfly_offset=8, indexing_header_size=8,
+                    public_length_offset=-8, vector_length_offset=-4,
+                    element_size=8, maximum_vector_length=0x10000000)
 
     def native_string_layout(self):
         """Return checked StringImpl fields and public atom/symbol flags.
@@ -605,6 +631,7 @@ class _CompiledProgramRecords:
                     cards=static_base - card_bytes, size_of_cards=card_bytes, card_shift=8,
                     string_cells=384 * 1024,
                     builtin_cells_pointer=-24, slim_closure_headers=(0x40, 0x48), closure_cells=0x50,
+                    single_character_strings=0x58, number_of_single_character_strings=256,
                     program_tables=0x1a78, program_identifiers=0x1a80,
                     size_of_program_identifiers=0x1a88, identifier_header_size=24,
                     closure_fact_numbers=0x1ae0, closure_facts=0x1b08,
