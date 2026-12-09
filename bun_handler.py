@@ -457,7 +457,12 @@ class _CompiledProgramRecords:
         method_base = up(global_base + globals_ * 24, 16384)
         site_base = method_base + up(methods, 16384)
         indices = up(site_base + sites * 16, 16384)
-        return dict(statics=-(1024 * 1024 + up(max(statics, 1), 65536)), string_cells=384 * 1024,
+        reserved_statics = up(max(statics, 1), 65536)
+        static_base = -(1024 * 1024 + reserved_statics)
+        card_bytes = reserved_statics >> 8
+        return dict(statics=static_base, size_of_statics=statics,
+                    cards=static_base - card_bytes, size_of_cards=card_bytes, card_shift=8,
+                    string_cells=384 * 1024,
                     builtin_cells_pointer=-24, slim_closure_headers=(0x40, 0x48), closure_cells=0x50,
                     program_tables=0x1a78, program_identifiers=0x1a80,
                     size_of_program_identifiers=0x1a88, identifier_header_size=24,

@@ -219,6 +219,22 @@ class AotRecordTests(unittest.TestCase):
         with self.assertRaises(h.BunFormatError):
             self.records(broken).instance_layout()
 
+    def test_static_card_regions_include_the_reserved_static_extent(self):
+        data, where = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        for size, reserved in ((0, 65536), (1, 65536), (65536, 65536),
+                               (65537, 131072), (0x1af260, 0x1b0000)):
+            with self.subTest(size=size):
+                changed = change(data, where['program'] + 8, '<I', size)
+                layout = self.records(changed).instance_layout()
+                self.assertEqual(layout['size_of_statics'], size)
+                self.assertEqual(layout['statics'], -(1024 * 1024 + reserved))
+                self.assertEqual(layout['card_shift'], 8)
+                self.assertEqual(layout['size_of_cards'], reserved >> 8)
+                self.assertEqual(layout['cards'] + layout['size_of_cards'], layout['statics'])
+                if size:
+                    last = layout['cards'] + ((size - 1) >> layout['card_shift'])
+                    self.assertLess(last, layout['statics'])
+
     def test_runtime_operations_require_matching_schema_identity(self):
         r = self.records()
         with self.assertRaisesRegex(NotImplementedError, 'schema identity'):
