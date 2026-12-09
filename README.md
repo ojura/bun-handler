@@ -328,6 +328,8 @@ the program-table directory.
 32-bit identifier form in `NamesOfSites`. `site_number_from_instance_offset()`
 converts a native index-of-site-answers displacement using the image's recorded
 instance sizes. `instance_layout()` exposes the corresponding region offsets.
+It also exposes the exact global-binding record count and 24-byte record size,
+so a binding selector need not treat page-alignment padding as additional rows.
 `recorded_options()` decodes the retained compilation options, including the
 `inspector` and `replaced_builtins` admission flags read by `Instance::options()`.
 `runtime_operation_offset()` exposes the decoded runtime operation byte offsets

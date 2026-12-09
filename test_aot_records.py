@@ -267,6 +267,8 @@ class AotRecordTests(unittest.TestCase):
         r = self.records(data)
         layout = r.instance_layout()
         self.assertEqual(layout['global_bindings'], 409600)
+        self.assertEqual(layout['number_of_global_bindings'], 1)
+        self.assertEqual(layout['global_binding_size'], 24)
         self.assertEqual(layout['method_table'], 425984)
         self.assertEqual(layout['site_caches'], 442368)
         self.assertEqual(layout['site_answer_indices'], 458752)
@@ -278,6 +280,17 @@ class AotRecordTests(unittest.TestCase):
         broken = change(data, where['program'] + 20, '<I', 4)
         with self.assertRaises(h.BunFormatError):
             self.records(broken).instance_layout()
+
+    def test_global_binding_count_is_distinct_from_the_padded_region_extent(self):
+        data, where = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        for count in (0, 1, 682, 683, 684):
+            changed = change(data, where['program'] + 16, '<I', count)
+            layout = self.records(changed).instance_layout()
+            with self.subTest(count=count):
+                self.assertEqual(layout['number_of_global_bindings'], count)
+                self.assertEqual(layout['global_binding_size'], 24)
+                self.assertLessEqual(layout['global_bindings'] + count * 24, layout['method_table'])
+                self.assertLess(layout['method_table'] - (layout['global_bindings'] + count * 24), 16384)
 
     def test_static_card_regions_include_the_reserved_static_extent(self):
         data, where = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)

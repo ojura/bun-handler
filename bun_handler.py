@@ -608,7 +608,8 @@ class _CompiledProgramRecords:
                     program_tables=0x1a78, program_identifiers=0x1a80,
                     size_of_program_identifiers=0x1a88, identifier_header_size=24,
                     closure_fact_numbers=0x1ae0, closure_facts=0x1b08,
-                    global_bindings=global_base, method_table=method_base,
+                    global_bindings=global_base, number_of_global_bindings=globals_,
+                    global_binding_size=24, method_table=method_base,
                     site_caches=site_base, site_answer_indices=indices,
                     number_of_sites=sites, end=up(indices + sites * 2, 16384))
 
