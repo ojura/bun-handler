@@ -231,7 +231,8 @@ class AotRecordTests(unittest.TestCase):
                              ('ThrowStackOverflowError', 0x790), ('PollBeforeEntering', 0x818),
                              ('GetByValAndCache', 0xad8), ('GetByValGeneric', 0xbb0),
                              ('LookupExceptionHandler', 0x1388), ('SingletonClosure', 0x888),
-                             ('PrepareBoundFunctionAllocation', 0xf38)):
+                             ('PrepareBoundFunctionAllocation', 0xf38), ('GetById', 0x9c0),
+                             ('GetByIdAndCache', 0xa08), ('FillSiteAnswers', 0xa20)):
             self.assertEqual(r.runtime_operation_offset(name), offset)
         with self.assertRaises(NotImplementedError):
             r.runtime_operation_offset('UndecodedOperation')
@@ -358,7 +359,10 @@ class AotRecordTests(unittest.TestCase):
         r = self.records(data)
         for number, name, form, count in (
                 (82, 'CallMethodOfBuiltinClassAtSite', 38, 2),
-                (146, 'CallValueWithoutThis', 0, 0),
+                (145, 'CallValue', 0, 2), (146, 'CallValueWithoutThis', 0, 0),
+                (147, 'CallValueCell', 0, 2),
+                (167, 'CallHostFunction', 0, 2), (168, 'CallHostFunctionWithoutBoxedCall', 0, 2),
+                (238, 'CallMethodById', 0, 2),
                 (155, 'ConstructValue', 0, 0),
                 (175, 'CallInternalFunction', 1, 2)):
             with self.subTest(family=name):

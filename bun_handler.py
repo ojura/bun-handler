@@ -278,6 +278,7 @@ class _CompiledProgramRecords:
         'NewClosureSlow': 53, 'ToString': 146, 'ToBoolean': 147,
         'GetPropertyEnumerator': 194, 'EnumeratorNext': 195, 'BuiltinCell': 265, 'SingletonClosure': 273,
         'ThrowStackOverflowError': 242, 'PollBeforeEntering': 259,
+        'GetById': 312, 'GetByIdAndCache': 321, 'FillSiteAnswers': 324,
         'GetByValAndCache': 347, 'GetByValGeneric': 374,
         # AOTRuntimeTable.h places this operation after 623 schema operations
         # and two reserved engine operations. It has no RuntimeOperation enum.
@@ -293,9 +294,10 @@ class _CompiledProgramRecords:
         8: 'ThrowStackOverflow', 12: 'PollAtPrologue', 13: 'PollAtPrologueWithoutCollecting',
         14: 'PollAtLoop', 15: 'PollBeforeEntering', 18: 'AllocateCell',
         28: 'NewClosure', 38: 'ValueIsTruthy',
-        82: 'CallMethodOfBuiltinClassAtSite', 146: 'CallValueWithoutThis',
-        148: 'CallValueCellWithoutThis', 155: 'ConstructValue',
-        175: 'CallInternalFunction', 227: 'CallMethodAtSite',
+        82: 'CallMethodOfBuiltinClassAtSite', 145: 'CallValue', 146: 'CallValueWithoutThis',
+        147: 'CallValueCell', 148: 'CallValueCellWithoutThis', 155: 'ConstructValue',
+        167: 'CallHostFunction', 168: 'CallHostFunctionWithoutBoxedCall',
+        175: 'CallInternalFunction', 227: 'CallMethodAtSite', 238: 'CallMethodById',
     }
 
     def stub_key(self, key):
