@@ -351,6 +351,21 @@ class _CompiledProgramRecords:
                     boxed_call_native_function_offset=0, boxed_call_targets_offset=8,
                     boxed_call_target_count=5)
 
+    def native_string_layout(self):
+        """Return checked StringImpl fields and public atom/symbol flags.
+
+        StringImplShape in the retained WTF ABI stores refcount/length, a
+        character pointer and hash/flags in 24 bytes. PropertyName distinguishes
+        symbols through flag_is_symbol; flag_is_atom identifies interned text.
+        Character storage is Latin-1 or UTF-16 according to flag_is_8bit.
+        """
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT native-string ABI identity')
+        return dict(size=24, refcount_offset=0, length_offset=4, data_offset=8,
+                    flags_offset=16, flag_is_static=1, flag_is_8bit=4,
+                    flag_is_atom=16, flag_is_symbol=32, flag_is_in_image=128,
+                    max_length=0x7fffffff)
+
     def stub_key(self, key):
         """Decode StubKey fields; semantic family names require the known ABI."""
         self._index(key, 1 << 64, 'stub key')

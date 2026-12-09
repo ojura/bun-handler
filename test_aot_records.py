@@ -521,6 +521,17 @@ class AotRecordTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             self.records().native_function_layout()
 
+    def test_native_string_fields_and_atom_symbol_flags_require_known_abi(self):
+        data, _ = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        layout = self.records(data).native_string_layout()
+        self.assertEqual(layout, dict(size=24, refcount_offset=0, length_offset=4, data_offset=8,
+                         flags_offset=16, flag_is_static=1, flag_is_8bit=4,
+                         flag_is_atom=16, flag_is_symbol=32, flag_is_in_image=128,
+                         max_length=0x7fffffff))
+        self.assertFalse(layout['flag_is_atom'] & layout['flag_is_symbol'])
+        with self.assertRaises(NotImplementedError):
+            self.records().native_string_layout()
+
     def test_bad_program_table_bounds(self):
         directory = self.where['program'] + 68 + 5 * 8
         for at, value in ((directory, 0), (directory + 4, 0xffffffff)):
