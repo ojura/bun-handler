@@ -266,10 +266,11 @@ class _CompiledProgramRecords:
     # read from the matching 21a350edab3cbc4a789d6515e14213a408af6868 engine.
     _X64_SCHEMA_IDENTITY = bytes.fromhex('559e71cb5d1f566d49366b11da2b22ce')
     _RUNTIME_OPERATIONS = {
-        'AllocateSlow': 41, 'CopyDataProperties': 48, 'CopyObject': 49,
+        'SetLiteralPrototype': 20, 'AllocateSlow': 41, 'CopyDataProperties': 48, 'CopyObject': 49,
         'NewClosureSlow': 53, 'ToString': 146, 'ToBoolean': 147,
         'GetPropertyEnumerator': 194, 'EnumeratorNext': 195, 'BuiltinCell': 265,
-        'ObjectDefineProperty': 470, 'StringTrim': 562,
+        'ThrowStackOverflowError': 242, 'PollBeforeEntering': 259,
+        'ObjectDefineProperty': 470, 'ObjectCreate': 473, 'StringTrim': 562,
         'StringToLowerCase': 567, 'StringToUpperCase': 568,
     }
     _STUB_FAMILIES = {
