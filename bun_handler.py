@@ -201,6 +201,7 @@ class _CompiledProgramRecords:
         version = self._u32(self.image, 72, 'format version')
         if version != 5:
             raise NotImplementedError(f'unsupported AOT image format {version}')
+        self.compiler_identity = bytes(self.image[16:32])
         size, code_offset, code_size, self.address = self._unpack(
             '<QQQQ', self.image, 32, 'image ranges')
         if size != len(self.image):
@@ -258,6 +259,73 @@ class _CompiledProgramRecords:
             raise BunFormatError('AOT string-header table has an incomplete record')
         self._functions = None
         self._function_starts = None
+
+    # Runtime-operation ordinals are schema ABI, not image-format versioning.
+    # This identity is the image's existing compiler compatibility identity,
+    # read from the matching 21a350edab3cbc4a789d6515e14213a408af6868 engine.
+    _X64_SCHEMA_IDENTITY = bytes.fromhex('559e71cb5d1f566d49366b11da2b22ce')
+    _RUNTIME_OPERATIONS = {
+        'AllocateSlow': 41, 'CopyDataProperties': 48, 'CopyObject': 49,
+        'NewClosureSlow': 53, 'ToString': 146, 'ToBoolean': 147,
+        'ObjectDefineProperty': 470, 'StringTrim': 562,
+        'StringToLowerCase': 567, 'StringToUpperCase': 568,
+    }
+
+    def runtime_operation_offset(self, name):
+        """Return a known operation's runtime-table byte offset for this ABI."""
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT runtime-operation schema identity')
+        if name not in self._RUNTIME_OPERATIONS:
+            raise NotImplementedError(f'AOT runtime operation {name!r} has no decoded schema entry')
+        return self._RUNTIME_OPERATIONS[name] * 8
+
+    def instance_layout(self):
+        """Return checked x86-64 instance-region offsets from InstanceSizes."""
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT instance-layout ABI identity')
+        statics, strings, globals_, sites, methods = self._unpack(
+            '<5I', self._program, 8, 'instance sizes')
+        if len(self.section('NamesOfSites')) != sites * 2:
+            raise BunFormatError('AOT site names do not match the instance site range')
+        up = lambda value, alignment: (value + alignment - 1) & -alignment
+        global_base = up(384 * 1024 + strings * 4, 8)
+        method_base = up(global_base + globals_ * 24, 16384)
+        site_base = method_base + up(methods, 16384)
+        indices = up(site_base + sites * 16, 16384)
+        return dict(statics=-(1024 * 1024 + up(max(statics, 1), 65536)), string_cells=384 * 1024,
+                    global_bindings=global_base, method_table=method_base,
+                    site_caches=site_base, site_answer_indices=indices,
+                    number_of_sites=sites, end=up(indices + sites * 2, 16384))
+
+    def site_number_from_instance_offset(self, offset):
+        """Convert an index-of-site-answers byte displacement to its site number."""
+        if not isinstance(offset, int) or isinstance(offset, bool):
+            raise BunFormatError('AOT site selector offset is not an integer')
+        layout = self.instance_layout()
+        relative = offset - layout['site_answer_indices']
+        if relative < 0 or relative % 2:
+            raise BunFormatError('AOT site selector has an invalid instance offset')
+        number = relative // 2
+        self._index(number, layout['number_of_sites'], 'site selector')
+        return number
+
+    def site_identifier(self, number):
+        """Read a site's identifier number, including the three-word escape."""
+        data = self.section('NamesOfSites')
+        if len(data) % 2:
+            raise BunFormatError('AOT site-name section has an incomplete word')
+        self._index(number, len(data) // 2, 'site name')
+        identifier = self._unpack('<H', data, number * 2, 'site name')[0]
+        if identifier == 0xffff:
+            identifier = self._u32(data, number * 2 + 2, 'escaped site name')
+            if identifier < 0xffff:
+                raise BunFormatError('AOT escaped site name is not canonical')
+        return identifier
+
+    def site_name(self, number):
+        """Return a site's materialized name, or None when no name is stored."""
+        identifier = self.site_identifier(number)
+        return self.string_header(identifier) if identifier else None
 
     def section(self, name):
         """Return the immutable bytes of an image section."""

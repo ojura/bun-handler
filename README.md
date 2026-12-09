@@ -279,6 +279,18 @@ Program-table payloads are individually bounded and may alias: the compiler's
 shares identical bytes when appending tables. Their offsets cannot point into
 the program-table directory.
 
+`site_name()` reads a materialized property-site name, including the escaped
+32-bit identifier form in `NamesOfSites`. `site_number_from_instance_offset()`
+converts a native index-of-site-answers displacement using the image's recorded
+instance sizes. `instance_layout()` exposes the corresponding region offsets.
+`runtime_operation_offset()` exposes the decoded runtime operation byte offsets
+used by allocation, conversion and property-definition helpers. Instance ABI and
+runtime-operation lookups require the compiler compatibility identity retained
+in the image; unfamiliar identities remain unsupported while generic record
+reads stay available. The operation definitions follow `AOTSchema.def`'s include
+order and [`AOTRuntimeTable.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/runtime/AOTRuntimeTable.h);
+the instance regions follow [`AOTInstanceLayout.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/runtime/AOTInstanceLayout.h).
+
 `can_handle()` returns false for compiled-program graphs because it tests
 source patchability. `source_modules()`, `read_source()`, every JavaScript
 extraction API, repacking, compaction and tweakcc recovery refuse these graphs

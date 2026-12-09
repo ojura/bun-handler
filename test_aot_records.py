@@ -5,10 +5,11 @@ import unittest
 import bun_handler as h
 
 
-def image_fixture(*, compact=True, wide_starts=False, text='setting'):
+def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), compiler_identity=bytes(16)):
     sections = {name: b'' for name in h._CompiledProgramRecords.SECTION_NAMES}
     program = bytearray(1600)
     struct.pack_into('<II', program, 0, 0x44505943, 0)
+    struct.pack_into('<I', program, 20, len(sites))
     struct.pack_into('<IIIIIII', program, 28, 2, 2, 6, 0, 0, 0, 2)
     struct.pack_into('<III', program, 56, 10, 12, 10)
     locations = {}
@@ -47,9 +48,11 @@ def image_fixture(*, compact=True, wide_starts=False, text='setting'):
         (1 << 62) | (14 << 58) | (n << 32) | offset) for n, offset in enumerate((8, 16)))
     raw = text.encode('utf-16-le')
     sections['Text'] = raw
+    sections['NamesOfSites'] = struct.pack(f'<{len(sites)}H', *sites)
     sections['StringHeaders'] = bytes(48)
     out = bytearray(576)
     out[:8] = h.BUN_COMPILED_PROGRAM_MAGIC
+    out[16:32] = compiler_identity
     struct.pack_into('<I', out, 72, 5)
     struct.pack_into('<I', out, 328, 2)
     struct.pack_into('<I', out, 336, 24)
@@ -167,6 +170,48 @@ class AotRecordTests(unittest.TestCase):
         r = self.records(data)
         self.assertEqual(bytes(r.table('returnedCaptures')), bytes(r.table('keyedLookups')))
         self.assertEqual(bytes(r.table('data')), bytes(r.table('keyedLookups')))
+
+    def test_site_names_and_extended_identifier_encoding(self):
+        data, _ = image_fixture(sites=(1, 0, 0xffff, 0x2345, 1))
+        r = self.records(data)
+        self.assertEqual(r.site_name(0), 'setting')
+        self.assertIsNone(r.site_name(1))
+        self.assertEqual(r.site_identifier(2), 0x12345)
+        for sites in ((0xffff,), (0xffff, 1), (0xffff, 1, 0)):
+            data, _ = image_fixture(sites=sites)
+            with self.subTest(sites=sites), self.assertRaises(h.BunFormatError):
+                self.records(data).site_identifier(0)
+
+    def test_instance_selectors_use_recorded_region_sizes(self):
+        data, where = image_fixture(sites=(1, 0, 1), compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        data = change(data, where['program'] + 8, '<5I', 1, 4096, 1, 3, 1)
+        r = self.records(data)
+        layout = r.instance_layout()
+        self.assertEqual(layout['global_bindings'], 409600)
+        self.assertEqual(layout['method_table'], 425984)
+        self.assertEqual(layout['site_caches'], 442368)
+        self.assertEqual(layout['site_answer_indices'], 458752)
+        self.assertEqual(layout['statics'], -1114112)
+        self.assertEqual(r.site_number_from_instance_offset(458756), 2)
+        for value in (True, 458751, 458753, 458758):
+            with self.subTest(value=value), self.assertRaises(h.BunFormatError):
+                r.site_number_from_instance_offset(value)
+        broken = change(data, where['program'] + 20, '<I', 4)
+        with self.assertRaises(h.BunFormatError):
+            self.records(broken).instance_layout()
+
+    def test_runtime_operations_require_matching_schema_identity(self):
+        r = self.records()
+        with self.assertRaisesRegex(NotImplementedError, 'schema identity'):
+            r.runtime_operation_offset('CopyObject')
+        with self.assertRaisesRegex(NotImplementedError, 'ABI identity'):
+            r.instance_layout()
+        data, _ = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        r = self.records(data)
+        self.assertEqual(r.runtime_operation_offset('CopyObject'), 0x188)
+        self.assertEqual(r.runtime_operation_offset('StringToLowerCase'), 0x11b8)
+        with self.assertRaises(NotImplementedError):
+            r.runtime_operation_offset('UndecodedOperation')
 
     def test_bad_program_table_bounds(self):
         directory = self.where['program'] + 68 + 5 * 8
