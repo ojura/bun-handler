@@ -112,7 +112,7 @@ class LinkedBytecodeTests(unittest.TestCase):
         self.assertEqual(h.BUN_FLAG_HAS_LINKED_BYTECODE_PAYLOAD, LINKED)
         self.assertEqual(h.BUN_LINKED_BYTECODE_REGION_COUNT, 6)
         self.assertEqual(h.BUN_LINKED_BYTECODE_RECORD_SIZE, 32)
-        self.assertEqual(h.BUN_KNOWN_FLAGS, 0x3fff)
+        self.assertEqual(h.BUN_KNOWN_FLAGS, 0x7fff)
 
     def test_overlapping_unaligned_entries_belong_to_one_payload(self):
         self.assert_payload(self.image)
@@ -299,8 +299,8 @@ class LinkedBytecodeTests(unittest.TestCase):
                          self.image.blob)
 
     def test_unknown_next_flag_is_refused(self):
-        bad = mutate(self.data, self.image.offsets_off + 28, '<I', self.image.flags | 0x4000)
-        with self.assertRaisesRegex(NotImplementedError, 'unknown flag bits 0x4000'):
+        bad = mutate(self.data, self.image.offsets_off + 28, '<I', self.image.flags | 0x8000)
+        with self.assertRaisesRegex(NotImplementedError, 'unknown flag bits 0x8000'):
             h.BunImage(bad)
 
     def test_append_edit_compact_preserves_linked_payload(self):

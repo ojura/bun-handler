@@ -73,7 +73,8 @@ PE_SECURITY_DIRECTORY_INDEX = 4
 # no records. Bits 5-9 append records immediately after the module table, in
 # bit order. Bit 10 is descriptive only; bits 11-12 add a prelinked graph/map
 # and an eight-byte runtime-options record. Bit 13 adds a linked bytecode
-# payload descriptor and six region ends. Unknown higher bits remain refused.
+# payload descriptor and six region ends. Bit 14 adds a compiled-program
+# descriptor, supported for read-only inspection. Unknown higher bits are refused.
 # Schema reference: Bun StandaloneModuleGraph.rs Flags/from_bytes/to_bytes.
 BUN_FLAG_SOURCE_TEXT_CONTIGUOUS = 1 << 4
 BUN_FLAG_HAS_SOURCE_HASHES = 1 << 5
@@ -87,7 +88,13 @@ BUN_FLAG_HAS_RUNTIME_OPTIONS = 1 << 12
 BUN_FLAG_HAS_LINKED_BYTECODE_PAYLOAD = 1 << 13
 BUN_LINKED_BYTECODE_REGION_COUNT = 6
 BUN_LINKED_BYTECODE_RECORD_SIZE = 8 + 4 * BUN_LINKED_BYTECODE_REGION_COUNT
-BUN_KNOWN_FLAGS = (1 << 14) - 1
+BUN_FLAG_HAS_COMPILED_PROGRAM = 1 << 14
+BUN_KNOWN_FLAGS = (1 << 15) - 1
+
+# compiled_program.rs: flag 2 is unused. Unknown record layouts must not be
+# interpreted as the layout of a source graph.
+BUN_COMPILED_PROGRAM_KNOWN_FLAGS = 0x3FFD
+BUN_COMPILED_PROGRAM_MAGIC = b"BUNAOT01"
 
 # Bun's Loader enum is append-only and currently occupies discriminants 0..21.
 # Invalid Rust enum discriminants are not merely unsupported values; reading
@@ -1056,8 +1063,202 @@ class BunImage:
             self.linked_bytecode_region_ends = ends
             at += BUN_LINKED_BYTECODE_RECORD_SIZE
 
+        self.compiled_program_record_off = None
+        self.compiled_program_record_end = None
+        self.compiled_program = (0, 0)
+        self.compiled_program_flags = 0
+        self.compiled_program_entries = ()
+        self.compiled_program_source_path_order = ()
+        self._compiled_program_paths = ()
+        if self.flags & BUN_FLAG_HAS_COMPILED_PROGRAM:
+            at = self._parse_compiled_program(at)
+
         self.optional_tail_off = self.modules_off + self.modules_len
         self.optional_tail_end = at
+
+    @property
+    def compiled_program_image(self):
+        """Read-only view of the bounded BUNAOT01 image, or None for source graphs.
+
+        The engine's internal image is opaque. This reader validates its graph
+        descriptor, signature and extent, not the inner JSC AOT structures.
+        """
+        if self.compiled_program_record_off is None:
+            return None
+        off, length = self.compiled_program
+        return self.blob[off:off + length]
+
+    def _parse_compiled_program(self, at):
+        """Validate the compiled_program.rs record, without decoding engine data."""
+        start = at
+
+        def take(size, label):
+            nonlocal at
+            end = self._need_optional_bytes(at, size, "compiled-program " + label)
+            result = self.blob[at:end]
+            at = end
+            return result
+
+        def word(label):
+            return struct.unpack("<I", take(4, label))[0]
+
+        def text(value, label, *, allow_empty=True):
+            if not allow_empty and not value:
+                raise BunFormatError(f"compiled-program {label} is empty")
+            if 0 in value:
+                raise BunFormatError(f"compiled-program {label} contains NUL")
+            try:
+                return bytes(value).decode("utf-8", "strict")
+            except UnicodeError as exc:
+                raise BunFormatError(f"compiled-program {label} is not UTF-8") from exc
+
+        paths = []
+
+        def pointed_path(off, length, label):
+            # append_entry_point_paths writes append_count_z for both pointers.
+            # Even an empty path owns its NUL byte.
+            if off + length >= self.modules_off:
+                raise BunFormatError(f"compiled-program {label} is not before the module table")
+            value = self.blob[off:off + length]
+            decoded = text(value, label)
+            if self.blob[off + length] != 0:
+                raise BunFormatError(f"compiled-program {label} is not NUL-terminated")
+            paths.append((label, off, length + 1))
+            return decoded
+
+        off, length, count, flags = struct.unpack("<IIII", take(16, "header"))
+        unknown = flags & ~BUN_COMPILED_PROGRAM_KNOWN_FLAGS
+        if unknown:
+            raise NotImplementedError(
+                f"compiled-program uses unknown flag bits 0x{unknown:x}")
+        if not length:
+            raise BunFormatError("compiled-program image is empty")
+        if off + length > self.modules_off:
+            raise BunFormatError("compiled-program image is not before the module table")
+        if ((self.section_header_size + off) % 8 or length % 8):
+            raise BunFormatError("compiled-program image is not 8-byte aligned")
+        if bytes(self.blob[off:off + 8]) != BUN_COMPILED_PROGRAM_MAGIC:
+            raise NotImplementedError("unsupported compiled-program image signature (expected BUNAOT01)")
+        if count > len(self.modules):
+            raise BunFormatError("compiled-program entry count exceeds module count")
+        records = take(count * 16, "entry points")
+        order = tuple(n[0] for n in struct.iter_unpack("<I", take(count * 4, "source-path order")))
+        if sorted(order) != list(range(count)):
+            raise BunFormatError("compiled-program source-path order is not a permutation")
+        module_paths = take(count * 8, "module paths")
+        entries = []
+        previous_index = -1
+        for i in range(count):
+            file_index, module_id, source_off, source_len = struct.unpack_from("<IIII", records, i * 16)
+            if not previous_index < file_index < len(self.modules):
+                raise BunFormatError("compiled-program file indices are not strictly increasing or in range")
+            previous_index = file_index
+            module_off, module_len = struct.unpack_from("<II", module_paths, i * 8)
+            entries.append({
+                "file_index": file_index,
+                "module_id": module_id,
+                "source_path": pointed_path(source_off, source_len, f"entry[{i}].source_path"),
+                "module_path": pointed_path(module_off, module_len, f"entry[{i}].module_path"),
+            })
+
+        def names(label, *, further=False):
+            name_count = word(label + " count")
+            size = word(label + " size")
+            block = take(size, label)
+            cursor = 0
+
+            def get_word():
+                nonlocal cursor
+                if cursor + 4 > len(block):
+                    raise BunFormatError(f"compiled-program {label} record is truncated")
+                result = struct.unpack_from("<I", block, cursor)[0]
+                cursor += 4
+                return result
+
+            def get_text(length):
+                nonlocal cursor
+                if cursor + length > len(block):
+                    raise BunFormatError(f"compiled-program {label} path is truncated")
+                result = bytes(block[cursor:cursor + length])
+                cursor += length
+                text(result, label)
+                return result
+
+            # Each record uses at least four words, even with empty strings.
+            if name_count > size // 16:
+                raise BunFormatError(f"compiled-program {label} count exceeds record space")
+            previous = None
+            if further:
+                for _ in range(name_count):
+                    length = get_word()
+                    if length == 0xFFFFFFFF:
+                        raise BunFormatError("compiled-program further package path is absent")
+                    name = get_text(length)
+                    for _ in range(2):
+                        length = get_word()
+                        if length != 0xFFFFFFFF:
+                            get_text(length)
+                    if get_word() not in (0, 1):
+                        raise BunFormatError("compiled-program further package flag is invalid")
+                    if previous is not None and name <= previous:
+                        raise BunFormatError("compiled-program package names are not strictly sorted")
+                    previous = name
+            else:
+                cursor = name_count * 16
+                for i in range(name_count):
+                    length, required, imported, hidden = struct.unpack_from("<IIII", block, i * 16)
+                    if any(index != 0xFFFFFFFF and index >= count for index in (required, imported)):
+                        raise BunFormatError("compiled-program package entry index is out of range")
+                    if hidden & ~7:
+                        raise NotImplementedError("compiled-program package uses unknown flags")
+                    name = get_text(length)
+                    if previous is not None and name <= previous:
+                        raise BunFormatError("compiled-program package names are not strictly sorted")
+                    previous = name
+            if cursor != size:
+                raise BunFormatError(f"compiled-program {label} has unconsumed bytes")
+
+        names("package names")
+        alias_count = word("path-alias count")
+        aliases = take(alias_count * 16, "path-alias records")
+        for folder_len, key_len, target_len, is_base_url in struct.iter_unpack("<IIII", aliases):
+            if is_base_url not in (0, 1):
+                raise BunFormatError("compiled-program path-alias flag is invalid")
+            for size, label in ((folder_len, "alias folder"), (key_len, "alias key"),
+                                (target_len, "alias target")):
+                text(take(size, label), label)
+        # These fields are byte strings or encoded lists defined by the resolver.
+        # Their internal contents are not needed for read-only graph inspection.
+        for flag, label in ((4, "root below working directory"), (16, "root folders"),
+                            (32, "root from executable"), (128, "root on build machine"),
+                            (256, "assets at root")):
+            if flags & flag:
+                value = take(word(label + " length"), label)
+                if flag in (4, 32, 128):
+                    text(value, label)
+        if flags & 1024:
+            word("levels above root")
+        if flags & 64:
+            names("further package names", further=True)
+        for flag, label in ((2048, "refused data"), (4096, "build loaders"),
+                            (8192, "filesystem-only files")):
+            if flags & flag:
+                take(word(label + " length"), label)
+
+        self.compiled_program_record_off = start
+        self.compiled_program_record_end = at
+        self.compiled_program = (off, length)
+        self.compiled_program_flags = flags
+        self.compiled_program_entries = tuple(entries)
+        self.compiled_program_source_path_order = order
+        self._compiled_program_paths = tuple(paths)
+        return at
+
+    def _require_source_graph(self):
+        if self.flags & BUN_FLAG_HAS_COMPILED_PROGRAM:
+            raise NotImplementedError(
+                "compiled-program graphs support read-only module and asset inspection; "
+                "JavaScript source extraction, rewriting, compaction and recovery are unsupported")
 
     def _runtime_blob_vaddr(self):
         # PE section VirtualAddress is an RVA (v5 compatibility); runtime
@@ -1128,6 +1329,9 @@ class BunImage:
 
         add_region("linked-bytecode payload", *self.linked_bytecode_payload,
                    alignment=BUN_BYTECODE_ALIGNMENT)
+        add_region("compiled-program image", *self.compiled_program)
+        for label, off, owned_length in self._compiled_program_paths:
+            add_region("compiled-program " + label, off, owned_length)
         for m in self.modules:
             i = m["index"]
             if not 0 <= m["encoding"] <= 2:
@@ -1320,6 +1524,7 @@ class BunImage:
         editing surface incomplete. Include every JS-like ESM/CJS module and let
         the reversible multi-module envelope preserve their identities.
         """
+        self._require_source_graph()
         entrypoint = self.entrypoint_module()
         modules = [
             m for m in self.modules
@@ -1346,6 +1551,7 @@ class BunImage:
         read_field(..., "contents") remains the raw-storage accessor. UTF-16
         with unpaired surrogates is refused, rather than replacing characters.
         """
+        self._require_source_graph()
         if rec["loader"] not in _JS_LOADERS or rec["module_format"] not in (1, 2):
             raise BunFormatError(f"module[{rec['index']}] is not executable JavaScript")
         raw = self.read_field(rec, "contents")
@@ -1395,6 +1601,7 @@ def _apply_blob_edits(img, edits):
     original physical cache bytes stay in the blob as unreachable padding; this
     keeps the operation surgical and avoids a full graph reserialization.
     """
+    img._require_source_graph()
     blob = img.blob
     ms = img.module_struct_size
     field_order = _FIELD_ORDER_52 if ms == 52 else _FIELD_ORDER_36
@@ -2388,6 +2595,14 @@ class _TweakccRebuildImage(BunImage):
     """
 
     def _parse_optional_records(self):
+        self._require_source_graph()
+        self.compiled_program_record_off = None
+        self.compiled_program_record_end = None
+        self.compiled_program = (0, 0)
+        self.compiled_program_flags = 0
+        self.compiled_program_entries = ()
+        self.compiled_program_source_path_order = ()
+        self._compiled_program_paths = ()
         # The known writer omits these records. Do not read their advertised
         # locations, which can alias argv, offsets, or lie outside the section.
         self.optional_tail_off = self.modules_off + self.modules_len

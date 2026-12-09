@@ -1,8 +1,10 @@
 # bun-handler
 
 `bun_handler.py` reads and rewrites the JavaScript inside Claude Code's native
-executables, which `bun build --compile` produces. It uses only the Python
-standard library (`hashlib`, `os`, `struct`, `subprocess`, `sys`, `tempfile`).
+executables built by `bun build --compile`. Graphs that contain an ahead-of-time
+compiled program support read-only module and asset inspection. The handler uses
+only the Python standard library (`hashlib`, `os`, `struct`, `subprocess`, `sys`,
+`tempfile`).
 The repository also includes synthetic tests and runtime validation scripts.
 
 ```sh
@@ -193,6 +195,68 @@ linked-bytecode support adds an executable layout and leaves source decoding
 unchanged. Extraction from 2.1.304, 2.1.305 and 2.1.309 matches the reader before
 this addition.
 
+## Compiled programs: read-only graph flag 0x4000
+
+`HAS_COMPILED_PROGRAM` adds a record after the linked-bytecode record and before
+`compile_exec_argv`. Bun defines the layout in
+[`StandaloneModuleGraph.rs`](https://github.com/oven-sh/bun/blob/85c2214eea170664306544ebe1fc806fabeb804d/src/standalone_graph/StandaloneModuleGraph.rs)
+and [`compiled_program.rs`](https://github.com/oven-sh/bun/blob/85c2214eea170664306544ebe1fc806fabeb804d/src/standalone_graph/compiled_program.rs):
+
+| Field | Encoding |
+|---|---|
+| Header | u32 image offset, u32 image length, u32 entry count, u32 program flags |
+| Entries | one record per entry: u32 file-table index, u32 engine module ID, source-path StringPointer |
+| Source-path order | one u32 entry index per entry |
+| Module paths | one StringPointer per entry |
+| Package names | u32 count, u32 block size, records and path bytes |
+| Path aliases | u32 count, fixed-size records and their strings |
+| Optional fields | flag-selected roots, package names, resolver data and other length-delimited fields |
+
+The reader checks record bounds and extent, strictly increasing file-table
+indices, the source-order permutation, UTF-8 paths and their NUL terminators,
+package references, alias flags, and the known program flags. The image must be
+nonempty, have the `BUNAOT01` signature, meet the serializer's minimum eight-byte
+storage alignment, and fit before the module table. The image and allocated path
+strings participate in the ordinary region-conflict checks, so they must not
+overlap source, assets, caches, other paths or metadata. Resolver lists and
+length-delimited auxiliary data remain opaque; their bounds are checked. Unknown
+graph flags, program flags, package flags and image signatures are refused.
+The handler does not parse the inner JavaScriptCore AOT image.
+
+```python
+image = bun_handler.BunImage(original)
+program = image.compiled_program_image  # read-only memoryview, or None for source graphs
+entries = image.compiled_program_entries  # file_index, module_id, source_path, module_path
+for module in image.modules:
+    if module["side"] == 1:
+        asset_bytes = image.read_field(module, "contents")
+```
+
+`compiled_program`, `compiled_program_flags`, `compiled_program_record_off`,
+`compiled_program_record_end`, and `compiled_program_source_path_order` expose
+the descriptor and its graph metadata. `modules --strict` lists the file table
+and its stored content lengths. `read_field()` reads raw storage, including an
+empty buffer when a record does not store source; it does not reconstruct source
+from the compiled image.
+
+`can_handle()` returns false for compiled-program graphs because it tests
+source patchability. `source_modules()`, `read_source()`, every JavaScript
+extraction API, repacking, compaction and tweakcc recovery refuse these graphs
+with `NotImplementedError`, including identity edits and graphs that retain
+source bytes. The tweakcc recovery reader also refuses the compiled-program
+flag when its record has been discarded. It must not turn missing source into
+an empty JavaScript program or discard the AOT program as an ordinary cache.
+`extract` reports the refusal before creating an output file.
+
+The installed Claude Code 2.1.340 has graph flags `0x417f`, 155 file records,
+and a 224-byte compiled-program record with seven entries and program flags 0.
+Its image starts at blob offset 16,376 and is 206,520,320 bytes long. Five
+executable JavaScript file records store empty contents. Two native-addon files
+also have compiled entries; each shares an engine module ID with its JavaScript
+wrapper, so module IDs are not required to be unique. Asset bytes remain readable
+through the file table. Synthetic fixtures cover ELF and PE, both module-record
+sizes and wrapper sizes, malformed records and rejected editing operations.
+
 ## Repairing other tools' output
 
 - `extract` and `modules` read a binary rebuilt by tweakcc's full serializer
@@ -232,7 +296,7 @@ proxy variables at the closed loopback port. Trace `execve`, `connect`, `sendto`
 From the repository root:
 
 ```sh
-# 380 synthetic tests using in-memory executable fixtures.
+# Synthetic tests using in-memory executable fixtures.
 python3 -I -B -m unittest discover -s . -v
 ```
 
