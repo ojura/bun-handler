@@ -294,12 +294,62 @@ class _CompiledProgramRecords:
         6: 'HandleExceptionPreservingRegisters', 7: 'HandleExceptionAtPrologue',
         8: 'ThrowStackOverflow', 12: 'PollAtPrologue', 13: 'PollAtPrologueWithoutCollecting',
         14: 'PollAtLoop', 15: 'PollBeforeEntering', 18: 'AllocateCell',
-        28: 'NewClosure', 38: 'ValueIsTruthy',
+        28: 'NewClosure', 38: 'ValueIsTruthy', 79: 'CallBoxedBuiltin',
         82: 'CallMethodOfBuiltinClassAtSite', 145: 'CallValue', 146: 'CallValueWithoutThis',
         147: 'CallValueCell', 148: 'CallValueCellWithoutThis', 155: 'ConstructValue',
         167: 'CallHostFunction', 168: 'CallHostFunctionWithoutBoxedCall',
         175: 'CallInternalFunction', 227: 'CallMethodAtSite', 238: 'CallMethodById',
     }
+
+    # AOTStubCoreFamilies.def: AOT_FORMS_OF_BOXED_CALLS, shared by families 79..92.
+    _BOXED_CALL_FORMS = (
+        'ArrayConcat', 'ArrayIncludes', 'ArrayIndexOf', 'ArrayIsArray',
+        'ArrayJoin', 'ArrayPop', 'ArrayPush', 'ArrayReverse',
+        'ArrayShift', 'ArraySlice', 'ArraySort', 'ArraySplice',
+        'ArrayToString', 'ArrayUnshift', 'DataViewGetFloat32', 'DataViewGetFloat64',
+        'DataViewGetInt16', 'DataViewGetInt32', 'DataViewGetInt8', 'DataViewGetUint16',
+        'DataViewGetUint32', 'DataViewGetUint8', 'DataViewSetFloat32', 'DataViewSetFloat64',
+        'DataViewSetInt16', 'DataViewSetInt32', 'DataViewSetInt8', 'DataViewSetUint16',
+        'DataViewSetUint32', 'DataViewSetUint8', 'DateGetDate', 'DateGetDay',
+        'DateGetFullYear', 'DateGetHours', 'DateGetMinutes', 'DateGetMonth',
+        'DateGetSeconds', 'DateGetTime', 'FunctionBind', 'IsNaN',
+        'JSONStringify', 'MapClear', 'MapDelete', 'MapGet',
+        'MapHas', 'MapSet', 'MapSize', 'MathMax',
+        'MathMin', 'ObjectFreeze', 'ObjectGetPrototypeOf', 'ObjectHasOwnProperty',
+        'ObjectIs', 'ObjectIsExtensible', 'ObjectIsFrozen', 'ObjectIsSealed',
+        'ObjectSetPrototypeOf', 'PromiseCatch', 'PromiseResolve', 'PromiseThen',
+        'RegExpExec', 'RegExpTest', 'SetAdd', 'SetClear',
+        'SetDelete', 'SetHas', 'SetSize', 'StringAt',
+        'StringCharAt', 'StringCharCodeAt', 'StringCodePointAt', 'StringEndsWith',
+        'StringIncludes', 'StringIndexOf', 'StringIsWellFormed', 'StringLastIndexOf',
+        'StringLocaleCompare', 'StringMatch', 'StringReplace', 'StringReplaceAll',
+        'StringSlice', 'StringSplit', 'StringStartsWith', 'StringSubstr',
+        'StringSubstring', 'StringToLowerCase', 'StringToUpperCase', 'StringTrim',
+        'StringTrimEnd', 'StringTrimStart', 'TypedArrayLength', 'WeakMapGet',
+        'WeakMapHas', 'WeakMapSet', 'WeakSetAdd', 'WeakSetHas',
+    )
+
+    def boxed_call_form(self, number):
+        """Return a checked boxed-call operation form, independent of builtin IDs."""
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT boxed-call ABI identity')
+        self._index(number, len(self._BOXED_CALL_FORMS), 'boxed-call form')
+        return self._BOXED_CALL_FORMS[number]
+
+    def native_function_layout(self):
+        """Return checked physical JSFunction/NativeExecutable and boxed-entry fields.
+
+        The active instance table address is not included: a consumer must
+        establish that from the code or runtime instance it owns.
+        """
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT native-function ABI identity')
+        return dict(js_function_type=0x25, type_offset=5, scope_offset=16,
+                    executable_offset=24, rare_data_tag=1, rare_data_executable_offset=48,
+                    native_executable_type=8, native_function_offset=40, boxed_call_index_offset=57,
+                    boxed_call_entry_size=64, boxed_call_entry_count=128,
+                    boxed_call_native_function_offset=0, boxed_call_targets_offset=8,
+                    boxed_call_target_count=5)
 
     def stub_key(self, key):
         """Decode StubKey fields; semantic family names require the known ABI."""
@@ -311,9 +361,11 @@ class _CompiledProgramRecords:
         if known and (family >= 377 or (key >> 39 & 7) >= 4 or (key >> 33 & 63) > 16):
             raise BunFormatError('AOT stub key has an invalid family, frame, or register')
         name = self._STUB_FAMILIES.get(family) if known else None
-        return dict(family_number=family, family=name,
+        form = key >> 48 & 127
+        form_name = self.boxed_call_form(form) if known and 79 <= family <= 92 else None
+        return dict(family_number=family, family=name, form_name=form_name,
                     never_returns=(3 <= family <= 8) if name is not None else None,
-                    form=key >> 48 & 127, count=key >> 42 & 63,
+                    form=form, count=key >> 42 & 63,
                     caller_frame=key >> 39 & 7,
                     operand_register=(key >> 33 & 63) - 1 if key >> 33 & 63 else None,
                     immediate=key & 0xffffffff if key >> 32 & 1 else None)

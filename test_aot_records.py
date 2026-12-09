@@ -488,6 +488,39 @@ class AotRecordTests(unittest.TestCase):
                 self.assertFalse(decoded['never_returns'])
                 self.assertIsNone(self.records().stub_key(key)['family'])
 
+    def test_boxed_forms_are_named_only_under_the_checked_compiler_identity(self):
+        data, _ = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        r = self.records(data)
+        for form, name in ((0, 'ArrayConcat'), (38, 'FunctionBind'), (49, 'ObjectFreeze'),
+                           (87, 'StringTrim'), (95, 'WeakSetHas')):
+            with self.subTest(form=form):
+                self.assertEqual(r.boxed_call_form(form), name)
+                key = (80 << 55) | (form << 48)
+                row = r.stub_key(key)
+                self.assertEqual((row['family'], row['form_name']), ('CallBoxedBuiltin', name))
+                raw = self.records().stub_key(key)
+                self.assertIsNone(raw['family'])
+                self.assertIsNone(raw['form_name'])
+        for form in (-1, 96, True, 1.0):
+            with self.subTest(form=form), self.assertRaises(h.BunFormatError):
+                r.boxed_call_form(form)
+        with self.assertRaises(h.BunFormatError):
+            r.stub_key((80 << 55) | (96 << 48))
+        with self.assertRaises(NotImplementedError):
+            self.records().boxed_call_form(87)
+
+    def test_native_function_layout_keeps_pointer_and_cached_index_fields_distinct(self):
+        data, _ = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        layout = self.records(data).native_function_layout()
+        self.assertEqual(layout, dict(js_function_type=0x25, type_offset=5, scope_offset=16,
+                         executable_offset=24, rare_data_tag=1, rare_data_executable_offset=48,
+                         native_executable_type=8, native_function_offset=40, boxed_call_index_offset=57,
+                         boxed_call_entry_size=64, boxed_call_entry_count=128,
+                         boxed_call_native_function_offset=0, boxed_call_targets_offset=8,
+                         boxed_call_target_count=5))
+        with self.assertRaises(NotImplementedError):
+            self.records().native_function_layout()
+
     def test_bad_program_table_bounds(self):
         directory = self.where['program'] + 68 + 5 * 8
         for at, value in ((directory, 0), (directory + 4, 0xffffffff)):
