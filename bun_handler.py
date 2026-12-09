@@ -386,7 +386,8 @@ class _CompiledProgramRecords:
     _X64_SCHEMA_IDENTITY = bytes.fromhex('559e71cb5d1f566d49366b11da2b22ce')
     _RUNTIME_OPERATIONS = {
         'SetLiteralPrototype': 20, 'AllocateSlow': 41, 'CopyDataProperties': 48, 'CopyObject': 49,
-        'NewClosureSlow': 53, 'BarrierSlow': 55, 'NewArrayAtReviewedSite': 62, 'AppendMembers': 70,
+        'NewClosureSlow': 53, 'BarrierSlow': 55, 'NewArray': 58, 'NewArrayOfHoles': 61,
+        'NewArrayAtReviewedSite': 62, 'AppendMembers': 70,
         'ReserveArrayCapacity': 73, 'GrowFilledArray': 74,
         'Flatten': 101, 'ToString': 146, 'ToBoolean': 147,
         'MulNumberAndValueAsNumber': 187, 'GetPropertyEnumerator': 194, 'EnumeratorNext': 195, 'BuiltinCell': 265, 'SingletonClosure': 273,

@@ -336,6 +336,7 @@ class AotRecordTests(unittest.TestCase):
                              ('Flatten', 0x328), ('StringFindCharacter8', 0x1080),
                              ('StringFind8', 0x10c0), ('StringReplaceRegExpString', 0x12b0),
                              ('StringReplaceRegExpWithFunction', 0x12c0),
+                             ('NewArray', 0x1d0), ('NewArrayOfHoles', 0x1e8),
                              ('NewArrayAtReviewedSite', 0x1f0), ('AppendMembers', 0x230),
                              ('ReserveArrayCapacity', 0x248), ('GrowFilledArray', 0x250),
                              ('NewSet', 0xc48), ('SetAdd', 0xc78),

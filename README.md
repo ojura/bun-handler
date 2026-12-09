@@ -499,3 +499,8 @@ independent review's probe scripts, unchanged.
 Windows binaries have been run only as 2.1.263 under Wine; the new graph records
 on PE, the other wrapper widths and the 36-byte module records are covered by
 synthetic fixtures only.
+
+The checked runtime operation map includes `NewArray` (58) and
+`NewArrayOfHoles` (61), whose pointer-table offsets are `0x1d0` and `0x1e8`.
+Their identities follow the ordered runtime declarations under the supported
+compiler ABI; normal-return Array and allocator semantics belong to consumers.
