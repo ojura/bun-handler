@@ -248,6 +248,22 @@ class AotRecordTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(h.BunFormatError):
                 r.stub_key(key)
 
+    def test_retained_builtin_method_and_constructor_families(self):
+        data, _ = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        r = self.records(data)
+        for number, name, form, count in (
+                (82, 'CallMethodOfBuiltinClassAtSite', 38, 2),
+                (146, 'CallValueWithoutThis', 0, 0),
+                (155, 'ConstructValue', 0, 0),
+                (175, 'CallInternalFunction', 1, 2)):
+            with self.subTest(family=name):
+                key = ((number + 1) << 55) | (form << 48) | (count << 42)
+                decoded = r.stub_key(key)
+                self.assertEqual((decoded['family'], decoded['form'], decoded['count']),
+                                 (name, form, count))
+                self.assertFalse(decoded['never_returns'])
+                self.assertIsNone(self.records().stub_key(key)['family'])
+
     def test_bad_program_table_bounds(self):
         directory = self.where['program'] + 68 + 5 * 8
         for at, value in ((directory, 0), (directory + 4, 0xffffffff)):

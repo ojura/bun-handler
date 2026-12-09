@@ -276,8 +276,10 @@ class _CompiledProgramRecords:
         6: 'HandleExceptionPreservingRegisters', 7: 'HandleExceptionAtPrologue',
         8: 'ThrowStackOverflow', 12: 'PollAtPrologue', 13: 'PollAtPrologueWithoutCollecting',
         14: 'PollAtLoop', 15: 'PollBeforeEntering', 18: 'AllocateCell',
-        28: 'NewClosure', 38: 'ValueIsTruthy', 148: 'CallValueCellWithoutThis',
-        227: 'CallMethodAtSite',
+        28: 'NewClosure', 38: 'ValueIsTruthy',
+        82: 'CallMethodOfBuiltinClassAtSite', 146: 'CallValueWithoutThis',
+        148: 'CallValueCellWithoutThis', 155: 'ConstructValue',
+        175: 'CallInternalFunction', 227: 'CallMethodAtSite',
     }
 
     def stub_key(self, key):
