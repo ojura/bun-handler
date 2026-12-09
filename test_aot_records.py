@@ -5,7 +5,7 @@ import unittest
 import bun_handler as h
 
 
-def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), identifiers=(), other_identifiers=(), slot_handlers=(), compiler_identity=bytes(16), closure_count=2):
+def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), identifiers=(), other_identifiers=(), slot_handlers=(), compiler_identity=bytes(16), closure_count=2, constant_words=(), listed_words=(), placed_constants=0):
     sections = {name: b'' for name in h._CompiledProgramRecords.SECTION_NAMES}
     program = bytearray(1600)
     struct.pack_into('<II', program, 0, 0x44505943, 0)
@@ -53,6 +53,8 @@ def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), 
                                + b''.join(struct.pack('<II', *row) for row in other_identifiers))
     sections['SlotHandlers'] = struct.pack(f'<{len(slot_handlers)}I', *slot_handlers)
     sections['StringHeaders'] = bytes(max(2, len(identifiers)) * 24)
+    sections['StringConstants'] = struct.pack(f'<{len(constant_words)}I', *constant_words)
+    sections['LongStrings'] = struct.pack(f'<{len(listed_words)}I', *listed_words)
     out = bytearray(576)
     out[:8] = h.BUN_COMPILED_PROGRAM_MAGIC
     out[16:32] = compiler_identity
@@ -60,7 +62,7 @@ def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), 
     struct.pack_into('<I', out, 328, 2)
     struct.pack_into('<I', out, 336, 24)
     struct.pack_into('<7I', out, 0x224, 2, closure_count, len(identifiers),
-                     max(2, len(identifiers)), 0, 0, 0)
+                     max(2, len(identifiers)), 0, 0, placed_constants)
     offsets = {}
     for index, name in enumerate(h._CompiledProgramRecords.SECTION_NAMES):
         out.extend(bytes(-len(out) % 16))
@@ -135,6 +137,64 @@ class AotRecordTests(unittest.TestCase):
     def test_text_decoding_uses_the_header_encoding(self):
         data, _ = image_fixture(text='žarište')
         self.assertEqual(self.records(data).record_layout(1)['fields'][0]['name'], 'žarište')
+
+    def test_string_cells_follow_constant_words_instead_of_header_numbers(self):
+        data, _ = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY,
+                                constant_words=(0x16000001, 0, 0x16000000))
+        records = self.records(data)
+        self.assertEqual(records.string_constant(0), 'setting')
+        self.assertIsNone(records.string_constant(1))
+        self.assertEqual(records.string_constant(2), '')
+        for number in (True, -1, 3):
+            with self.subTest(number=number), self.assertRaises(h.BunFormatError):
+                records.string_constant(number)
+
+    def test_listed_and_placed_string_ranges_keep_their_own_encoding(self):
+        data, _ = image_fixture(text='žarište', compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY,
+                                constant_words=(0x19000000, 0x19000001), listed_words=(3, 0, 4, 3))
+        self.assertEqual(self.records(data).string_constant(0), 'žar')
+        self.assertEqual(self.records(data).string_constant(1), 'riš')
+        data, where = image_fixture(text='1234', compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY,
+                                    constant_words=((2 << 7) | 3, 0xb8000000, 0xabcdef), placed_constants=1)
+        data = bytearray(data)
+        at = where['sections']['Text']
+        data[at:at + 8] = b'abcdefgh'
+        self.assertEqual(self.records(data).string_constant(0), 'cde')
+        self.assertEqual(self.records(data).string_constant(1), 'cde')
+        with self.assertRaises(h.BunFormatError):
+            self.records(data).string_constant(2)  # Hash, not a constant.
+
+    def test_string_constant_headers_and_ranges_are_bounded(self):
+        cases = (dict(constant_words=(0x16000002,)),
+                 dict(constant_words=(0x18000000,), listed_words=(0, 0)),
+                 dict(constant_words=(0x18000001,), listed_words=(1,)),
+                 dict(constant_words=(0x19000000,), listed_words=((100 << 8) | 3,)),
+                 dict(constant_words=(0, 123), placed_constants=1),
+                 dict(constant_words=(3, 0xb8000001, 123), placed_constants=1),
+                 dict(constant_words=(3, 4, 5), placed_constants=2))
+        for arguments in cases:
+            with self.subTest(arguments=arguments), self.assertRaises(h.BunFormatError):
+                data, _ = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY, **arguments)
+                self.records(data).string_constant(1 if arguments.get('constant_words') == (3, 0xb8000001, 123) else 0)
+        data, where = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY,
+                                    constant_words=(0x16000001,))
+        broken = change(data, where['sections']['StringHeaders'] + 24 + 8, '<Q', 0)
+        with self.assertRaises(h.BunFormatError):
+            self.records(broken).string_constant(0)
+        section = h._CompiledProgramRecords.SECTION_NAMES.index('StringConstants')
+        with self.assertRaises(h.BunFormatError):
+            self.records(change(data, 112 + section * 8 + 4, '<I', 3)).string_constant(0)
+
+    def test_string_constant_unsupported_abi_and_coded_text_stay_explicit(self):
+        data, _ = image_fixture(constant_words=(0x16000001,))
+        with self.assertRaises(NotImplementedError):
+            self.records(data).string_constant(0)
+        data, _ = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY,
+                                constant_words=(0x98000000,))
+        with self.assertRaisesRegex(NotImplementedError, 'coded string'):
+            self.records(data).string_constant(0)
+        with self.assertRaisesRegex(NotImplementedError, 'image form'):
+            self.records(change(data, 93, '<B', 1)).string_constant(0)
 
     def test_mutable_input_is_copied(self):
         mutable = bytearray(self.data)

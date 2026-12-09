@@ -535,6 +535,65 @@ class _CompiledProgramRecords:
         except UnicodeDecodeError as exc:
             raise BunFormatError('AOT string contains invalid UTF-16') from exc
 
+    def string_constant(self, number):
+        """Decode one string-cell constant without confusing it with a header ID.
+
+        ImageText::stringConstant indexes a prefix of StringConstants; its
+        trailing words are hashes of placed constants. Header, placed Latin-1
+        and listed Latin-1/UTF-16 forms are supported. Encoded text stays
+        explicitly unavailable until its separate codec is implemented.
+        """
+        self.identifier_count()  # Checked absolute-image ABI and header tail.
+        data = self.section('StringConstants')
+        placed = self._u32(self.image, 0x23c, 'placed string count')
+        if len(data) % 4 or placed > len(data) // 4:
+            raise BunFormatError('AOT string constants have an invalid word or hash extent')
+        count = len(data) // 4 - placed
+        if placed > count:
+            raise BunFormatError('AOT placed string hashes exceed their constant prefix')
+        self._index(number, count, 'string constant')
+        word = self._u32(data, number * 4, 'string constant')
+        if number < placed:
+            offset, length, width = word >> 7, word & 127, 1
+            if length < 2:
+                raise BunFormatError('AOT placed string has an invalid encoded length')
+        else:
+            if not word:
+                return None
+            index = word & 0xffffff
+            if not word & (1 << 27):
+                headers = self._u32(self.image, 0x230, 'string header count')
+                self._index(index, headers, 'string constant header')
+                length = self._u32(self.section('StringHeaders'), index * 24 + 4, 'string header length')
+                if not length:
+                    return ''
+                value = self.string_header(index)
+                if value is None:
+                    raise BunFormatError('AOT string constant names an absent nonempty header')
+                return value
+            if word & (1 << 31):
+                if not word & (1 << 29):
+                    raise NotImplementedError('AOT coded string constants are not decoded')
+                self._index(index, placed, 'placed string reference')
+                packed = self._u32(data, index * 4, 'placed string')
+                offset, length = packed >> 7, packed & 127
+                if length < 2:
+                    raise BunFormatError('AOT placed string has an invalid encoded length')
+            else:
+                listed = self.section('LongStrings')
+                if len(listed) % 4:
+                    raise BunFormatError('AOT listed string table has an incomplete word')
+                first = self._u32(listed, index * 4, 'listed string')
+                offset, length = first >> 8, first & 255
+                if not length:
+                    offset, length = self._unpack('<II', listed, index * 4 + 4, 'long listed string')
+            width = 2 if word & (1 << 24) else 1
+        raw = self._slice(self.section('Text'), offset, length * width, 'string constant text')
+        try:
+            return bytes(raw).decode('latin1' if width == 1 else 'utf-16-le')
+        except UnicodeDecodeError as exc:
+            raise BunFormatError('AOT string constant contains invalid UTF-16') from exc
+
     def closure_cell_number(self, number):
         """Decode the sparse singleton-cell index for a closure number.
 
