@@ -45,7 +45,9 @@ Why changed modules must shed compiled state:
 """
 import bisect
 import hashlib
+import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -270,7 +272,7 @@ class _CompiledProgramRecords:
         'NewClosureSlow': 53, 'ToString': 146, 'ToBoolean': 147,
         'GetPropertyEnumerator': 194, 'EnumeratorNext': 195, 'BuiltinCell': 265,
         'ThrowStackOverflowError': 242, 'PollBeforeEntering': 259,
-        'ObjectDefineProperty': 470, 'ObjectCreate': 473, 'StringTrim': 562,
+        'ObjectDefineProperty': 470, 'ObjectCreate': 473, 'PrepareProxyAllocation': 488, 'StringTrim': 562,
         'StringToLowerCase': 567, 'StringToUpperCase': 568,
     }
     _STUB_FAMILIES = {
@@ -691,6 +693,8 @@ class Elf64:
             raise BunFormatError(f"unsupported ELF header version {e_version}")
 
         self.data = _immutable_bytes(data, "binary")
+        self.e_type = e_type
+        self.e_entry = struct.unpack_from("<Q", data, 24)[0]
         self.e_phoff = struct.unpack_from("<Q", data, 32)[0]
         self.e_shoff = struct.unpack_from("<Q", data, 40)[0]
         self.e_ehsize = struct.unpack_from("<H", data, 52)[0]
@@ -792,6 +796,34 @@ class Elf64:
                     raise BunFormatError(
                         f"PT_LOAD segment {i} violates p_offset/p_vaddr congruence")
             self.segments.append(segment)
+
+    def virtual_file_offset(self, address, size, *, flags=None):
+        """Map one virtual range through unique file-backed PT_LOAD data.
+
+        Partial intersecting loads are ambiguous too. Requested permissions
+        are exact, so consumers can require read-only data or executable code.
+        """
+        if (type(address) is not int or type(size) is not int or address < 0
+                or size <= 0 or address + size > 1 << 64):
+            raise BunFormatError("ELF virtual range has an invalid address or size")
+        loads = [segment for segment in self.segments
+                 if segment["type"] == ELF_PT_LOAD
+                 and address < segment["vaddr"] + segment["memsz"]
+                 and segment["vaddr"] < address + size]
+        if len(loads) != 1:
+            raise BunFormatError("ELF virtual range has no unique load mapping")
+        segment = loads[0]
+        delta = address - segment["vaddr"]
+        if delta < 0 or size > segment["filesz"] - delta:
+            raise BunFormatError("ELF virtual range is not fully file-backed")
+        if flags is not None and segment["flags"] != flags:
+            raise BunFormatError("ELF virtual range has unsupported load permissions")
+        return segment["foff"] + delta
+
+    def virtual_bytes(self, address, size, *, flags=None):
+        """Return a read-only view of a checked virtual range in this ELF."""
+        offset = self.virtual_file_offset(address, size, flags=flags)
+        return memoryview(self.data)[offset:offset + size]
 
     def section(self, name):
         for s in self.sections:
@@ -1196,6 +1228,261 @@ def _verify_reference_container(current, reference):
     if c.certificate_size and current.data != reference.data:
         raise BunFormatError("modified PE lineage must not retain a stale certificate")
 
+
+
+class _LinkedBuiltinTable:
+    """Decode BuiltinTableData at a caller-supplied virtual address.
+
+    The image ABI supplies the record layout. The retained token hash checks
+    its numeric namespace; the generated-source hash is compatibility data.
+    Runtime ownership belongs to the caller's code proof. Compiler-only
+    arrays may be absent and are not dereferenced.
+    """
+
+    KINDS = ('namespace', 'constructor', 'function', 'prototype', 'method',
+             'accessor', 'data_property', 'constant', 'native_binding')
+    MUTABILITIES = ('changes_on_its_own', 'constant_unless_written', 'always_locked')
+
+    def __init__(self, elf, compiler_identity, address):
+        if compiler_identity != _CompiledProgramRecords._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported linked builtin-table ABI identity')
+        if not isinstance(elf, Elf64) or elf.e_type != 2:
+            raise NotImplementedError('linked builtin tables require a fixed-address x64 ELF')
+        self._elf, self._data = elf, elf.data
+        self._text_cache = {}
+        if type(address) is not int or address < 0 or address % 8:
+            raise BunFormatError('AOT builtin table address is not an aligned virtual address')
+        self.address = address
+        table_offset = self._file_offset(address, 696, 'builtin table')
+        descriptions = self._sections('.bun_aot')
+        if len(descriptions) != 1:
+            raise BunFormatError('AOT runtime has ambiguous description sections')
+        description = descriptions[0]
+        offset, end = description['foff'], description['foff'] + description['size']
+        hashes = []
+        while offset < end:
+            if end - offset < 16:
+                raise BunFormatError('AOT runtime description is truncated')
+            size = struct.unpack_from('<I', self._data, offset + 8)[0]
+            if size < 16 or size % 8 or size > end - offset:
+                raise BunFormatError('AOT runtime description has an invalid size')
+            if self._data[offset:offset + 8] == b'BUNAOTTB':
+                if size != 24:
+                    raise BunFormatError('AOT builtin-table description has an invalid size')
+                hashes.append(struct.unpack_from('<III', self._data, offset + 12))
+            offset += size
+        if len(hashes) != 1:
+            raise BunFormatError('AOT runtime must describe exactly one builtin table')
+        self.token_hash, self.table_hash, self.host_bindings_hash = hashes[0]
+        try:
+            selected = self._decode(table_offset)
+        except UnicodeError:
+            raise BunFormatError('AOT builtin text or token has an unsupported encoding') from None
+        if selected['token_hash'] != self.token_hash:
+            raise BunFormatError('AOT builtin table does not match the retained token namespace')
+        self.offset = selected['offset']
+        self._rows, self._names = selected['rows'], selected['names']
+        self.locked_members = selected['locked']
+        self._closed, self._opened = selected['closed'], selected['opened']
+        self._paths = {row['path']: row['number'] for row in self._rows}
+
+    def _sections(self, name):
+        sections = [s for s in self._elf.sections if s['name'] == name]
+        if not sections:
+            raise NotImplementedError(f'AOT linked table requires a read-only {name} section')
+        spans = []
+        for section in sections:
+            if section['type'] != 1 or section['flags'] & 5:
+                raise NotImplementedError(f'AOT linked table requires read-only {name} sections')
+            if not section['flags'] & 2 or not section['size']:
+                raise BunFormatError(f'AOT {name} is not allocated file data')
+            if self._file_offset(section['vaddr'], section['size'], name) != section['foff']:
+                raise BunFormatError(f'AOT {name} section and load mapping disagree')
+            spans.append((section['foff'], section['foff'] + section['size']))
+        spans.sort()
+        if any(a[1] > b[0] for a, b in zip(spans, spans[1:])):
+            raise BunFormatError(f'AOT {name} sections overlap')
+        return tuple(sections)
+
+    def _file_offset(self, address, size, label):
+        try:
+            return self._elf.virtual_file_offset(address, size, flags=4)
+        except BunFormatError as error:
+            raise BunFormatError(f'AOT {label}: {error}') from None
+
+    def _texts(self, address):
+        if address in self._text_cache:
+            return self._text_cache[address]
+        at = self._file_offset(address, 4, 'builtin text count')
+        count = struct.unpack_from('<I', self._data, at)[0]
+        if not 0 <= count <= 65533:
+            raise BunFormatError('AOT builtin text count exceeds ID range')
+        self._file_offset(address, 4 * (count + 2), 'builtin text offsets')
+        starts = struct.unpack_from(f'<{count + 1}I', self._data, at + 4)
+        if starts[0] or any(a >= b for a, b in zip(starts, starts[1:])):
+            raise BunFormatError('AOT builtin text offsets are not increasing')
+        self._file_offset(address, 4 * (count + 2) + starts[-1], 'builtin characters')
+        first = at + 4 * (count + 2)
+        texts = []
+        for begin, end in zip(starts, starts[1:]):
+            data = self._data[first + begin:first + end]
+            if not data or data[-1] or b'\0' in data[:-1]:
+                raise BunFormatError('AOT builtin text has an invalid terminator')
+            texts.append(data[:-1].decode('utf-8'))
+        result = tuple(texts)
+        self._text_cache[address] = result
+        return result
+
+    def _span(self, at, width, limit, label):
+        address, count = struct.unpack_from('<QQ', self._data, at)
+        if count > limit:
+            raise BunFormatError(f'AOT {label} count exceeds its ID range')
+        if not count:
+            return memoryview(b'')
+        offset = self._file_offset(address, count * width, label)
+        return memoryview(self._data)[offset:offset + count * width]
+
+    def _ids(self, at, limit, label):
+        view = self._span(at, 2, limit, label)
+        result = tuple(x[0] for x in struct.iter_unpack('<H', view))
+        if any(x >= limit for x in result) or tuple(sorted(set(result))) != result:
+            raise BunFormatError(f'AOT {label} contains invalid or unsorted IDs')
+        return result
+
+    @staticmethod
+    def _token(parts, qualified=False):
+        rendered = ''
+        for index, part in enumerate(parts):
+            if part.startswith('@@@'):
+                rendered += '[Symbol.for(' + json.dumps(part[3:], ensure_ascii=False) + ')]'
+            elif part.startswith('@@'):
+                rendered += '[Symbol.' + part[2:] + ']'
+            else:
+                rendered += ('.' if index else '') + part
+        replacements = {'$': 'Dollar', '&': 'Ampersand', "'": 'Apostrophe',
+                        '*': 'Asterisk', '+': 'Plus', chr(96): 'Backtick'}
+        words = [''.join(replacements.get(c, c) for c in part)
+                 for part in re.split(r'[.:/\-\[\]@%\s()"]+', rendered) if part]
+        if qualified:
+            return '_'.join(words)
+        token = ''.join(word[0].upper() + word[1:] for word in words)
+        return '_' + token if token[:1].isdigit() or token in ('Self', '_', 'ALL', 'COUNT') else token
+
+    def _decode(self, offset):
+        names = [self._texts(struct.unpack_from('<Q', self._data, offset + 128 + i * 8)[0])
+                 for i in range(3)]
+        if any(tuple(sorted(set(group))) != group for group in names):
+            raise BunFormatError('AOT builtin text names are not in unique sorted order')
+        all_names = (*names[0], *('@@' + x for x in names[1]), *('@@@' + x for x in names[2]))
+        if len(all_names) > 65533 or len(set(all_names)) != len(all_names):
+            raise BunFormatError('AOT builtin names exceed or duplicate their ID space')
+        raw_rows = self._span(offset, 40, 65533, 'builtins')
+        count = len(raw_rows) // 40
+        if not count:
+            raise BunFormatError('AOT builtin table is empty')
+        rows = []
+        for number, raw in enumerate(struct.iter_unpack('<6BHQ9H5Bx', raw_rows)):
+            kind, origin, scope, mutability, prototype, platforms, flags, marks = raw[:8]
+            holder, name, inherits, instance, same, first, length, overload, overload_count = raw[8:17]
+            if (kind >= len(self.KINDS) or origin > 1 or scope > 1 or mutability > 2
+                    or prototype > 2 or platforms & ~31 or name >= len(all_names)
+                    or any(x != 65535 and x >= count for x in (holder, inherits, same))
+                    or (length and (first >= count or length > count - first))
+                    or any(x > 1 for x in raw[17:])):
+                raise BunFormatError('AOT builtin row contains invalid enums or references')
+            rows.append(dict(number=number, kind=self.KINDS[kind],
+                origin=('engine', 'host')[origin], scope=('realm', 'module')[scope],
+                mutability=self.MUTABILITIES[mutability], prototype_link=prototype,
+                platforms=platforms, flags=flags, marks=marks,
+                holder=None if holder == 65535 else holder,
+                name=all_names[name], name_number=name,
+                inherits_from=None if inherits == 65535 else inherits,
+                instance_class=None if instance == 65535 else instance,
+                same_object_as=None if same == 65535 else same,
+                first_member=None if first == 65535 else first, member_count=length,
+                first_overload=None if overload == 65535 else overload, overload_count=overload_count,
+                is_named_by_text=bool(raw[17]), is_added_at_first_read=bool(raw[18]),
+                is_added_as_enumerable=bool(raw[19]), can_be_listed=bool(raw[20]),
+                is_read_without_type=bool(raw[21])))
+        if rows[0]['name'] != 'globalThis' or rows[0]['holder'] is not None:
+            raise BunFormatError('AOT builtin zero is not its global root')
+        for row in rows:
+            path, current, seen = [], row['number'], set()
+            while current is not None:
+                if current in seen:
+                    raise BunFormatError('AOT builtin holder cycle')
+                seen.add(current)
+                path.append(rows[current]['name'])
+                current = rows[current]['holder']
+            row['path'] = tuple(reversed(path))
+            members = rows[row['first_member']:row['first_member'] + row['member_count']] if row['member_count'] else []
+            if any(member['holder'] != row['number'] for member in members):
+                raise BunFormatError('AOT builtin member range disagrees with holders')
+            member_names = tuple(member['name_number'] for member in members)
+            if tuple(sorted(set(member_names))) != member_names:
+                raise BunFormatError('AOT builtin members are not in name order')
+            if row['holder'] is not None:
+                owner = rows[row['holder']]
+                if (owner['first_member'] is None or not owner['first_member'] <= row['number']
+                        < owner['first_member'] + owner['member_count']):
+                    raise BunFormatError('AOT builtin holder does not own its member')
+        if len({row['path'] for row in rows}) != count:
+            raise BunFormatError('AOT builtin paths are ambiguous')
+        qualified = self._ids(offset + 216, count, 'qualified builtin tokens')
+        locked = self._ids(offset + 648, count, 'locked builtin members')
+        token_hash = 0x811c9dc5
+        for row in rows:
+            path = row['path'][1:] if row['path'][0] == 'globalThis' and len(row['path']) > 1 else row['path']
+            if row['number'] not in qualified:
+                token = self._token(path)
+            elif row['holder'] is None:
+                token = self._token(path) + '_'
+            else:
+                holder_path = rows[row['holder']]['path']
+                if holder_path[0] == 'globalThis' and len(holder_path) > 1:
+                    holder_path = holder_path[1:]
+                token = self._token(holder_path) + '_' + self._token((row['name'],), True)
+            for byte in token.encode('latin1') + b'\0':
+                token_hash = ((token_hash ^ byte) * 0x1000193) & 0xffffffff
+            row['table_locked'] = row['number'] in locked
+        closed, opened, previous = {}, {}, -1
+        view = self._span(offset + 632, 40, count, 'closed builtin keys')
+        for at in range(0, len(view), 40):
+            holder = struct.unpack_from('<H', view, at)[0]
+            if not previous < holder < count:
+                raise BunFormatError('AOT closed builtin holders are invalid or unsorted')
+            previous = holder
+            # Decode each embedded span by its actual file location.
+            address, length = struct.unpack_from('<QQ', view, at + 8)
+            address2, length2 = struct.unpack_from('<QQ', view, at + 24)
+            def keys(address, length):
+                if length > len(all_names):
+                    raise BunFormatError('AOT closed-key count exceeds names')
+                offset = self._file_offset(address, length * 2, 'closed keys') if length else 0
+                data = memoryview(self._data)[offset:offset + length * 2]
+                ids = struct.unpack_from(f'<{length}H', data)
+                if any(x >= len(all_names) for x in ids) or tuple(sorted(set(ids))) != ids:
+                    raise BunFormatError('AOT closed-key names are invalid or unsorted')
+                return tuple(all_names[x] for x in ids)
+            closed[holder], opened[holder] = keys(address, length), keys(address2, length2)
+        return dict(offset=offset, rows=tuple(rows), names=all_names, locked=locked,
+                    closed=closed, opened=opened, token_hash=token_hash)
+
+    def builtin(self, number):
+        _CompiledProgramRecords._index(number, len(self._rows), 'runtime builtin')
+        return dict(self._rows[number])
+
+    def find(self, path):
+        number = self._paths.get(tuple(path))
+        return self.builtin(number) if number is not None else None
+
+    def closed_keys(self, holder):
+        self.builtin(holder)
+        return self._closed.get(holder, ())
+
+    def open_names(self, holder):
+        self.builtin(holder)
+        return self._opened.get(holder, ())
 
 
 class BunImage:
@@ -1617,6 +1904,17 @@ class BunImage:
         if not hasattr(self, '_compiled_records'):
             self._compiled_records = _CompiledProgramRecords(image)
         return self._compiled_records
+
+    def builtin_table_at(self, address):
+        """Decode records at a linked-table address established by the caller.
+
+        This accessor checks records and their token namespace. Runtime
+        ownership requires a separate proof of the actual code or binding.
+        """
+        records = self.compiled_program_records
+        if records is None:
+            raise NotImplementedError("linked builtin records require a compiled program")
+        return _LinkedBuiltinTable(self.elf, records.compiler_identity, address)
 
     def _parse_compiled_program(self, at):
         """Validate the compiled_program.rs record, without decoding engine data."""
