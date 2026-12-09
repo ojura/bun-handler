@@ -1,0 +1,229 @@
+"""Read-only AOT records and corrupt-reference behavior; fixtures are not executed."""
+import struct
+import unittest
+
+import bun_handler as h
+
+
+def image_fixture(*, compact=True, wide_starts=False, text='setting'):
+    sections = {name: b'' for name in h._CompiledProgramRecords.SECTION_NAMES}
+    program = bytearray(1600)
+    struct.pack_into('<II', program, 0, 0x44505943, 0)
+    struct.pack_into('<IIIIIII', program, 28, 2, 2, 6, 0, 0, 0, 2)
+    struct.pack_into('<III', program, 56, 10, 12, 10)
+    locations = {}
+
+    def table(name, offset, data):
+        index, width = h._CompiledProgramRecords.TABLES[name]
+        assert len(data) % width == 0
+        struct.pack_into('<II', program, 68 + index * 8, offset, len(data) // width)
+        program[offset:offset + len(data)] = data
+        locations[name] = offset
+
+    struct.pack_into('<HBBHHBBBBI', program, 896, 0, 0, 0, 1, 0, 7, 0, 0, 0, 0)
+    struct.pack_into('<IIIIHHIiI', program, 928, 0, 5, 1, 32, 1, 0, 1, 0, 0)
+    struct.pack_into('<IHHI', program, 960, 1 | (1 << 24), 0, 224, 24)
+    # EnvironmentData shares the table of shape pointers, but has a different
+    # format. Its bytes deliberately resemble plausible object field counts.
+    struct.pack_into('<IIIIIII', program, 976, 3, 4, 2, 1, 32, 1, 0)
+    table('types', 1004, struct.pack('<I', 0))
+    table('layouts', 1008, struct.pack('<III', 0, 928, 976))
+    table('allocationRows', 1020, b'\x01\0\0\0\0\0')
+    table('allocationForms', 1026, struct.pack('<I3sBH', 32768, b'\0\0\0', 0, 4))
+    table('functionRecordNumbers', 1040, bytes(12))
+    table('sourceFunctions', 1052, struct.pack('<IIII', 0, 0x80000002, 1, 4))
+    table('data', 1072, struct.pack('<QQ', 6, 7))
+    sections['ProgramTables'] = program
+    if compact:
+        sections['Functions'] = struct.pack('<IIIHHIII', 0, 1, 2, 0, 0, 0xfffffffe, 0, 0) + b'\x0a\0\0\0'
+    else:
+        sections['Functions'] = struct.pack('<IIIIIIII', 0xffffffff, 1, 2, 0, 0, 0xfffffffe, 0, 0) + b'\x0a\0\0\0'
+    if wide_starts:
+        sections['FunctionStarts'] = struct.pack('<IIIII', 0, 0, 0x80000001, 8, 16)
+    else:
+        sections['FunctionStarts'] = struct.pack('<HHII', 8, 16, 0xffffffff, 0)
+    sections['SideTables'] = b'\0'
+    sections['ClosureWords'] = b''.join(struct.pack('<Q',
+        (1 << 62) | (14 << 58) | (n << 32) | offset) for n, offset in enumerate((8, 16)))
+    raw = text.encode('utf-16-le')
+    sections['Text'] = raw
+    sections['StringHeaders'] = bytes(48)
+    out = bytearray(576)
+    out[:8] = h.BUN_COMPILED_PROGRAM_MAGIC
+    struct.pack_into('<I', out, 72, 5)
+    struct.pack_into('<I', out, 328, 2)
+    struct.pack_into('<I', out, 336, 24)
+    offsets = {}
+    for index, name in enumerate(h._CompiledProgramRecords.SECTION_NAMES):
+        out.extend(bytes(-len(out) % 16))
+        offsets[name] = len(out)
+        data = sections[name]
+        struct.pack_into('<II', out, 112 + index * 8, len(out), len(data))
+        out.extend(data)
+    out.extend(bytes(-len(out) % 16))
+    code_offset = len(out)
+    out.extend(bytes(range(64)))
+    struct.pack_into('<QQQQ', out, 32, len(out), code_offset, 64, 0x100000)
+    struct.pack_into('<IIQII', out, offsets['StringHeaders'] + 24,
+        1, len(raw) // 2, 0x100000 + offsets['Text'], 0x80, 0)
+    return bytes(out), dict(sections=offsets, tables=locations, program=offsets['ProgramTables'])
+
+
+def change(data, offset, fmt, *values):
+    out = bytearray(data)
+    struct.pack_into(fmt, out, offset, *values)
+    return bytes(out)
+
+
+class AotRecordTests(unittest.TestCase):
+    def setUp(self):
+        self.data, self.where = image_fixture()
+
+    def records(self, data=None):
+        return h._CompiledProgramRecords(self.data if data is None else data)
+
+    def test_indices_remain_distinct(self):
+        r = self.records()
+        allocation = r.allocation(0)
+        self.assertEqual((allocation['shape'], allocation['form']), (1, 0))
+        layout = r.record_layout(allocation['shape'])
+        self.assertEqual((layout['shape'], layout['index']), (1, 5))
+        field = layout['fields'][0]
+        self.assertEqual((field['name'], field['offset']), ('setting', 24))
+        closure_number = r.runtime_type(field['type_number'])['tests'][0]['operand']
+        closure = r.closure(closure_number)
+        self.assertEqual((closure['number'], closure['function_id'], closure['source_function']), (0, 10, 1))
+        self.assertEqual(r.function_at_code_offset(closure['code_offset'])['function_id'], 10)
+        with self.assertRaises(h.BunFormatError):
+            r.closure(10)
+
+    def test_compact_and_full_function_lists_and_wide_starts(self):
+        for compact in (True, False):
+            for wide in (True, False):
+                with self.subTest(compact=compact, wide=wide):
+                    data, _ = image_fixture(compact=compact, wide_starts=wide)
+                    r = self.records(data)
+                    self.assertEqual([(x['function_id'], x['source_function'], x['start'], x['end'])
+                                      for x in r.functions()], [(10, 1, 8, 16), (11, 4, 16, 24)])
+                    self.assertIsNone(r.function_at_code_offset(0))
+                    self.assertIsNone(r.function_at_code_offset(24))
+                    self.assertEqual(r.function_at_code_offset(23)['function_id'], 11)
+
+    def test_text_decoding_uses_the_header_encoding(self):
+        data, _ = image_fixture(text='žarište')
+        self.assertEqual(self.records(data).record_layout(1)['fields'][0]['name'], 'žarište')
+
+    def test_mutable_input_is_copied(self):
+        mutable = bytearray(self.data)
+        r = self.records(memoryview(mutable).toreadonly())
+        mutable[:] = bytes(len(mutable))
+        self.assertEqual(r.record_layout(1)['fields'][0]['name'], 'setting')
+        self.assertTrue(r.code.readonly)
+        self.assertTrue(r.table('layouts').readonly)
+
+    def test_unknown_format_and_truncated_header(self):
+        with self.assertRaisesRegex(NotImplementedError, 'format 6'):
+            self.records(change(self.data, 72, '<I', 6))
+        for end in (0, 7, 72, 379):
+            with self.subTest(end=end), self.assertRaises(h.BunFormatError):
+                self.records(self.data[:end])
+
+    def test_bad_image_ranges(self):
+        for at, fmt, value in ((32, '<Q', len(self.data) - 1),
+                               (40, '<Q', len(self.data) + 1),
+                               (48, '<Q', len(self.data) + 1),
+                               (112, '<I', 112), (116, '<I', len(self.data))):
+            with self.subTest(at=at), self.assertRaises(h.BunFormatError):
+                self.records(change(self.data, at, fmt, value))
+
+    def test_overlapping_sections(self):
+        second = 112 + 8
+        data = change(self.data, second, '<I', self.where['sections']['Functions'])
+        with self.assertRaisesRegex(h.BunFormatError, 'overlap'):
+            self.records(data)
+
+    def test_bad_program_table_bounds(self):
+        directory = self.where['program'] + 68 + 5 * 8
+        for at, value in ((directory, 0), (directory + 4, 0xffffffff)):
+            with self.subTest(at=at), self.assertRaises(h.BunFormatError):
+                self.records(change(self.data, at, '<I', value))
+
+    def test_environment_shapes_do_not_decode_as_object_layouts(self):
+        with self.assertRaisesRegex(NotImplementedError, 'environment'):
+            self.records().record_layout(2)
+
+    def test_unnamed_builtin_result_fields_are_distinct_slots(self):
+        data = bytearray(self.data)
+        base = self.where['program']
+        struct.pack_into('<I', data, base + self.where['tables']['layouts'] + 4, 1200)
+        struct.pack_into('<IIIIHHIiI', data, base + 1200, 6, 5, 1, 48, 2, 0, 1, 0, 0)
+        struct.pack_into('<IHHIIHHI', data, base + 1232, 0, 0, 224, 24, 0, 0, 224, 32)
+        fields = self.records(data).record_layout(1)['fields']
+        self.assertEqual([(x['name'], x['offset']) for x in fields], [(None, 24), (None, 32)])
+
+    def test_source_function_bitmap_and_unterminated_bitmap(self):
+        at = self.where['program'] + self.where['tables']['sourceFunctions']
+        data = change(self.data, at, '<IIII', 1, 64, 16, 0)
+        self.assertEqual(self.records(data).source_function(10), 1)
+        self.assertEqual(self.records(data).source_function(11), 5)
+        data = change(self.data, at, '<IIII', 1, 64, 0, 0)
+        with self.assertRaisesRegex(h.BunFormatError, 'bitmap'):
+            self.records(data).source_function(11)
+
+    def test_bad_layout_identity_and_field(self):
+        base = self.where['program']
+        mutations = ((928, '<I', 3), (928 + 8, '<I', 2),
+                     (928 + 4, '<I', 7), (928 + 12, '<I', 8),
+                     (960, '<I', 100000), (960 + 8, '<I', 32),
+                     (960 + 8, '<I', 19 << 24))
+        for at, fmt, value in mutations:
+            with self.subTest(at=at, value=value), self.assertRaises(h.BunFormatError):
+                self.records(change(self.data, base + at, fmt, value)).record_layout(1)
+
+    def test_bad_allocation_shape_and_form(self):
+        at = self.where['program'] + self.where['tables']['allocationRows']
+        for offset in (0, 3):
+            with self.subTest(offset=offset), self.assertRaises(h.BunFormatError):
+                self.records(change(self.data, at + offset, '<B', 99)).allocation(0)
+
+    def test_bad_string_pointer_length_and_encoding(self):
+        at = self.where['sections']['StringHeaders'] + 24
+        for offset, fmt, value in ((8, '<Q', 0x100000), (4, '<I', 0xffffffff), (20, '<I', 1)):
+            with self.subTest(offset=offset), self.assertRaises(h.BunFormatError):
+                self.records(change(self.data, at + offset, fmt, value)).string_header(1)
+        data = change(self.data, self.where['sections']['Text'], '<H', 0xd800)
+        with self.assertRaisesRegex(h.BunFormatError, 'UTF-16'):
+            self.records(data).string_header(1)
+
+    def test_bad_closure_word(self):
+        at = self.where['sections']['ClosureWords']
+        word = struct.unpack_from('<Q', self.data, at)[0]
+        for changed in (word ^ (1 << 62), word | (2 << 32), (word & ~0xffffffff) | 100):
+            with self.subTest(word=changed), self.assertRaises(h.BunFormatError):
+                self.records(change(self.data, at, '<Q', changed)).closure(0)
+
+    def test_bad_runtime_type_and_closure_operand(self):
+        at = self.where['program'] + 896
+        for offset, fmt, value in ((2, '<B', 8), (8, '<B', 255), (12, '<I', 3), (4, '<H', 0xffff)):
+            with self.subTest(offset=offset), self.assertRaises(h.BunFormatError):
+                self.records(change(self.data, at + offset, fmt, value)).runtime_type(224)
+
+    def test_bad_function_directory_and_code_start(self):
+        at = self.where['sections']['Functions']
+        starts = self.where['sections']['FunctionStarts']
+        for offset, fmt, value in ((at + 8, '<I', 3), (at + 16, '<I', 0xffffffff),
+                                   (starts + 2, '<H', 7), (starts + 2, '<H', 100)):
+            with self.subTest(offset=offset), self.assertRaises(h.BunFormatError):
+                self.records(change(self.data, offset, fmt, value)).functions()
+
+    def test_index_validation_rejects_negative_and_boolean_indices(self):
+        r = self.records()
+        for lookup in (r.allocation, r.record_layout, r.closure, r.string_header,
+                       r.source_function, r.function_at_code_offset):
+            for value in (-1, True, 0xffffffff):
+                with self.subTest(lookup=lookup, value=value), self.assertRaises(h.BunFormatError):
+                    lookup(value)
+
+
+if __name__ == '__main__':
+    unittest.main()

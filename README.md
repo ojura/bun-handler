@@ -221,7 +221,8 @@ strings participate in the ordinary region-conflict checks, so they must not
 overlap source, assets, caches, other paths or metadata. Resolver lists and
 length-delimited auxiliary data remain opaque; their bounds are checked. Unknown
 graph flags, program flags, package flags and image signatures are refused.
-The handler does not parse the inner JavaScriptCore AOT image.
+The graph reader preserves the inner JavaScriptCore AOT image. The optional
+`compiled_program_records` API checks the engine records described below.
 
 ```python
 image = bun_handler.BunImage(original)
@@ -238,6 +239,35 @@ the descriptor and its graph metadata. `modules --strict` lists the file table
 and its stored content lengths. `read_field()` reads raw storage, including an
 empty buffer when a record does not store source; it does not reconstruct source
 from the compiled image.
+
+`compiled_program_records` reads x86-64 JSC image format 5 through the definitions
+in [AOTImageFormat.h](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/image/AOTImageFormat.h)
+and [AOTProgramTables.h](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/object/AOTProgramTables.h).
+It checks section extents and overlap, table bounds, record kinds, string storage,
+allocation references, closure identities, and function-number/code ranges.
+Source graphs return `None`; an unsupported image format raises
+`NotImplementedError`, and a malformed requested record raises `BunFormatError`.
+
+```python
+records = image.compiled_program_records
+allocation = records.allocation(allocation_row)
+layout = records.record_layout(allocation['shape'])
+for field in layout['fields']:
+    print(field['name'], field['offset'], field['representation'])
+closure = records.closure(closure_number)
+function = records.function_at_code_offset(closure['code_offset'])
+code = records.code[function['start']:function['end']]
+```
+
+Allocation rows select allocation forms and object shapes. `record_layout()`
+returns an object's layout index separately from its shape; environment shapes
+use a different record format and are reported as unsupported by this method.
+`runtime_type()` reads field type tests, including exact closure-number tests.
+`closure()` accepts a closure number and returns its distinct FunctionID, source
+FunctionID, and code entry. `functions()` returns every compiled entry and its
+code interval. `stub_addresses()` returns recorded stub keys and code offsets.
+The exposed code, sections and table bytes are immutable. These records support
+static analysis; application-level parser semantics remain the consumer's task.
 
 `can_handle()` returns false for compiled-program graphs because it tests
 source patchability. `source_modules()`, `read_source()`, every JavaScript

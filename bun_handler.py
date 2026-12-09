@@ -43,6 +43,7 @@ Why changed modules must shed compiled state:
   and sourcemap pointers. Unchanged modules retain their compiled state
   byte-for-byte.
 """
+import bisect
 import hashlib
 import os
 import struct
@@ -130,6 +131,358 @@ _JS_LOADERS = frozenset((0, 1, 2, 3))  # JSX, JS, TS, TSX
 
 class BunFormatError(Exception):
     """The binary is not a supported, well-formed Bun .bun-section image."""
+
+
+class _CompiledProgramRecords:
+    """Checked, read-only records from the x86-64 JSC AOT image.
+
+    The records follow WebKit's AOTImageFormat.h, AOTProgramTables.h,
+    AOTLayoutData.h, AOTFunctionData.h and AOTRuntimeType.h. A layout shape,
+    an allocation row, a closure number and a FunctionID are separate indices.
+    Each public lookup checks the bounds and kind before following a reference.
+    This class neither executes the image nor interprets its machine code.
+    """
+
+    SECTION_NAMES = (
+        'Functions', 'FunctionStarts', 'CodeGranules', 'InnerEntries', 'Frames',
+        'FrameMaps', 'ClosureWords', 'Positions', 'FaultSites', 'SideTables',
+        'SharedCodeCopies', 'Strings', 'LongStrings', 'Text', 'Identifiers',
+        'StringConstants', 'NamesOfSites', 'StringHeaders', 'RegExps',
+        'RegExpHashes', 'RegExpDetails', 'WebAssemblyDirectory', 'ProgramTables',
+        'StubAddresses', 'StubReturnSites', 'MethodTable', 'SlotHandlers',
+    )
+    # ProgramTableIndex and the size of each requested record. The unrequested
+    # tables remain opaque; consumers do not duplicate this format directory.
+    TABLES = {
+        'types': (0, 4), 'layouts': (2, 4), 'allocationRows': (5, 6),
+        'allocationForms': (6, 10), 'returnedCaptures': (22, 8),
+        'keyedLookups': (23, 8), 'functionRecordNumbers': (29, 1),
+        'sourceFunctions': (32, 4), 'data': (57, 8),
+    }
+    LAYOUT_KINDS = ('record', 'instance', 'container', 'environment', 'closure',
+                    'coroutine_frame', 'builtin_result', 'module_namespace')
+    SLOT_NAMES = ('js_value', 'cell', 'cell32', 'optional_cell32', 'int32',
+                  'optional_int32', 'uint32', 'int64', 'optional_int64', 'double',
+                  'optional_double', 'float', 'boolean', 'optional_boolean',
+                  'uint8', 'int8', 'uint16', 'int16', 'deferred_closure')
+    CELL_TESTS = ('is_object', 'is_callable', 'cell_type_is', 'shape_in',
+                  'inherits_class_info', 'is_pristine', 'is_builtin_cell',
+                  'is_closure_of', 'is_symbol', 'sharing_mode_is', 'is_namespace_of')
+
+    @staticmethod
+    def _slice(data, offset, length, label):
+        if (not isinstance(offset, int) or not isinstance(length, int)
+                or offset < 0 or length < 0 or offset > len(data)
+                or length > len(data) - offset):
+            raise BunFormatError(f'AOT {label} is outside its owning record')
+        return data[offset:offset + length]
+
+    @classmethod
+    def _unpack(cls, fmt, data, offset, label):
+        return struct.unpack(fmt, cls._slice(data, offset, struct.calcsize(fmt), label))
+
+    @classmethod
+    def _u32(cls, data, offset, label):
+        return cls._unpack('<I', data, offset, label)[0]
+
+    @staticmethod
+    def _index(index, count, label):
+        if type(index) is not int or not 0 <= index < count:
+            raise BunFormatError(f'AOT {label} index is out of range')
+
+    def __init__(self, data):
+        if isinstance(data, memoryview) and isinstance(data.obj, bytes):
+            self.image = data
+        else:
+            self.image = memoryview(bytes(data))
+        self._slice(self.image, 0, 380, 'image header')
+        if bytes(self.image[:8]) != BUN_COMPILED_PROGRAM_MAGIC:
+            raise BunFormatError('AOT image signature is invalid')
+        version = self._u32(self.image, 72, 'format version')
+        if version != 5:
+            raise NotImplementedError(f'unsupported AOT image format {version}')
+        size, code_offset, code_size, self.address = self._unpack(
+            '<QQQQ', self.image, 32, 'image ranges')
+        if size != len(self.image):
+            raise BunFormatError('AOT image size does not match its graph descriptor')
+        self.code = self._slice(self.image, code_offset, code_size, 'machine code')
+        self.code_offset = code_offset
+        self._sections = {}
+        self._section_offsets = {}
+        extents = [(code_offset, code_offset + code_size, 'machine code')]
+        for index, name in enumerate(self.SECTION_NAMES):
+            offset, length = self._unpack('<II', self.image, 112 + index * 8, name)
+            if length and (offset < 380 or offset % 16):
+                raise BunFormatError(f'AOT {name} has an invalid section offset')
+            self._sections[name] = self._slice(self.image, offset, length, name)
+            self._section_offsets[name] = offset
+            if length:
+                extents.append((offset, offset + length, name))
+        extents.sort()
+        for before, after in zip(extents, extents[1:]):
+            if before[1] > after[0]:
+                raise BunFormatError(f'AOT sections {before[2]} and {after[2]} overlap')
+        self.function_count = self._u32(self.image, 328, 'function count')
+        self._program = self.section('ProgramTables')
+        self._slice(self._program, 0, 68 + 103 * 8, 'program table directory')
+        if self._u32(self._program, 0, 'program magic') != 0x44505943:
+            raise BunFormatError('AOT program table signature is invalid')
+        self.shape_count = self._u32(self._program, 28, 'shape count')
+        self.first_environment_shape = self._u32(self._program, 32, 'first environment shape')
+        self.layout_index_count = self._u32(self._program, 36, 'layout index count')
+        self.type_shift = self._u32(self._program, 52, 'type shift')
+        if self.type_shift > 16 or self.first_environment_shape > self.shape_count + 1:
+            raise BunFormatError('AOT program type or shape range is invalid')
+        self.closure_first, self.closure_end, self.omitted_closure_words = self._unpack(
+            '<III', self._program, 56, 'closure range')
+        if not self.omitted_closure_words <= self.closure_first <= self.closure_end:
+            raise BunFormatError('AOT closure range is invalid')
+        if len(self.section('ClosureWords')) != (self.closure_end - self.omitted_closure_words) * 8:
+            raise BunFormatError('AOT closure words do not match the recorded range')
+        self._tables = {}
+        for name, (index, width) in self.TABLES.items():
+            offset, count = self._unpack('<II', self._program, 68 + index * 8, name)
+            if count and offset < 68 + 103 * 8:
+                raise BunFormatError(f'AOT {name} overlaps the program directory')
+            self._tables[name] = self._slice(self._program, offset, count * width, name)
+        if self.table_count('layouts') != self.shape_count + 1:
+            raise BunFormatError('AOT layout table does not match its shape range')
+        if self.closure_end > self.table_count('functionRecordNumbers'):
+            raise BunFormatError('AOT closure functions exceed the function records')
+        if len(self.section('StringHeaders')) % 24:
+            raise BunFormatError('AOT string-header table has an incomplete record')
+        self._functions = None
+        self._function_starts = None
+
+    def section(self, name):
+        """Return the immutable bytes of an image section."""
+        return self._sections[name]
+
+    def table(self, name):
+        """Return a checked immutable program table with the documented record size."""
+        return self._tables[name]
+
+    def table_count(self, name):
+        return len(self.table(name)) // self.TABLES[name][1]
+
+    def string_header(self, number):
+        """Decode a materialized StringImpl header; absent text stays unavailable."""
+        headers = self.section('StringHeaders')
+        self._index(number, len(headers) // 24, 'string header')
+        refcount, length, pointer, flags, unused = self._unpack(
+            '<IIQII', headers, number * 24, 'string header')
+        if not pointer:
+            return None
+        if unused or not flags & 0x80:
+            raise BunFormatError('AOT materialized string header has invalid flags')
+        text_base = self.address + self._section_offsets['Text']
+        offset = pointer - text_base
+        width = 1 if flags & 4 else 2
+        raw = self._slice(self.section('Text'), offset, length * width, 'string text')
+        try:
+            return bytes(raw).decode('latin1' if width == 1 else 'utf-16-le')
+        except UnicodeDecodeError as exc:
+            raise BunFormatError('AOT string contains invalid UTF-16') from exc
+
+    def record_layout(self, shape):
+        """Return an object layout. Environment shapes use a different record format."""
+        self._index(shape, self.shape_count + 1, 'layout shape')
+        if shape >= self.first_environment_shape:
+            raise NotImplementedError('AOT environment shapes are not object layouts')
+        offset = self._u32(self.table('layouts'), shape * 4, 'layout offset')
+        if not offset:
+            return None
+        flags, index, stored_shape, size, count, operands, orders, references, order_offset = self._unpack(
+            '<IIIIHHIiI', self._program, offset, 'object layout')
+        kind = flags & 15
+        if (kind not in (0, 1, 2, 6, 7) or stored_shape != shape
+                or index >= self.layout_index_count or size < 16 or size % 8):
+            raise BunFormatError('AOT object layout has invalid kind, identity or size')
+        self._slice(self._program, offset + 32, count * 12 + operands * 4, 'layout fields')
+        fields = []
+        names = set()
+        for field_index in range(count):
+            name_and_flags, field_flags, type_number, slot = self._unpack(
+                '<IHHI', self._program, offset + 32 + field_index * 12, 'layout field')
+            name = name_and_flags & 0xffffff
+            representation, slot_offset = slot >> 24, slot & 0xffffff
+            if (name and name in names) or representation >= len(self.SLOT_NAMES):
+                raise BunFormatError('AOT layout field has a duplicate name or invalid slot')
+            names.add(name)
+            text = self.string_header(name) if name else None
+            # Out-of-line, deferred and special slots do not refer to an inline
+            # JSValue. Consumers must check representation before using offsets.
+            if representation == 0 and not field_flags & 2 and slot_offset + 8 > size:
+                raise BunFormatError('AOT inline field exceeds its allocated object')
+            fields.append(dict(index=field_index, name=text, name_number=name,
+                attributes=name_and_flags >> 24, flags=field_flags,
+                type_number=type_number, offset=slot_offset,
+                representation=self.SLOT_NAMES[representation], slot=slot))
+        return dict(shape=shape, index=index, kind=self.LAYOUT_KINDS[kind], size=size,
+            flags=flags, offset=offset, fields=tuple(fields), orders=orders,
+            order_offset=order_offset, references_offset=references)
+
+    def allocation(self, row_index):
+        self._index(row_index, self.table_count('allocationRows'), 'allocation row')
+        row = self.table('allocationRows')[row_index * 6:row_index * 6 + 6]
+        shape, form = int.from_bytes(row[:3], 'little'), int.from_bytes(row[3:], 'little')
+        self._index(shape, self.shape_count + 1, 'allocation shape')
+        self._index(form, self.table_count('allocationForms'), 'allocation form')
+        data = self.table('allocationForms')[form * 10:form * 10 + 10]
+        order, flags, low_size = self._unpack('<I3xBH', data, 0, 'allocation form')
+        size = (((flags >> 2) << 16) | low_size) * 8
+        if size < 16:
+            raise BunFormatError('AOT allocation form is smaller than its object header')
+        return dict(row=row_index, shape=shape, form=form, size=size, order_word=order,
+                    born_unfinished=bool(flags & 1), constructed=bool(flags & 2))
+
+    def stub_addresses(self):
+        data = self.section('StubAddresses')
+        if len(data) % 16:
+            raise BunFormatError('AOT stub-address table has an incomplete record')
+        result = []
+        for key, offset, call_convention in struct.iter_unpack('<QII', data):
+            if offset >= len(self.code) or call_convention not in (0, 1):
+                raise BunFormatError('AOT stub address or call convention is invalid')
+            result.append(dict(key=key, offset=offset, uses_call_convention=bool(call_convention)))
+        return tuple(result)
+
+    def runtime_type(self, type_number):
+        self._index(type_number, 1 << 16, 'field type')
+        offset = type_number << self.type_shift
+        primitives, flags, many, count, literals = self._unpack(
+            '<HBBHH', self._program, offset, 'runtime type')
+        if flags & ~7 or primitives & ~0x3fff:
+            raise BunFormatError('AOT runtime type flags are invalid')
+        optional_words = (4 if flags & 1 else 0) + bool(flags & 2) + bool(flags & 4)
+        self._slice(self._program, offset + 8, count * 8 + (literals + optional_words) * 4, 'runtime type members')
+        tests = []
+        for at in range(offset + 8, offset + 8 + count * 8, 8):
+            kind, first, last, unused, operand = self._unpack('<BBBBI', self._program, at, 'cell test')
+            if kind >= len(self.CELL_TESTS) or unused:
+                raise BunFormatError('AOT runtime cell test is invalid')
+            if kind == 7:
+                self._index(operand, self.closure_end - self.closure_first, 'closure test')
+            tests.append(dict(kind=self.CELL_TESTS[kind], first_cell_type=first,
+                              last_cell_type=last, operand=operand))
+        if many != 255 and many > count:
+            raise BunFormatError('AOT runtime type function-test count exceeds its tests')
+        strings_at = offset + 8 + count * 8
+        strings = tuple(self._u32(self._program, strings_at + j * 4, 'literal string') for j in range(literals))
+        optional_at = strings_at + literals * 4
+        integer_range = None
+        if flags & 1:
+            integer_range = self._unpack('<qq', self._program, optional_at, 'integer range')
+            if integer_range[0] > integer_range[1]:
+                raise BunFormatError('AOT integer type range is reversed')
+        return dict(offset=offset, primitives=primitives, tests=tuple(tests),
+                    literal_strings=strings, integer_range=integer_range, flags=flags)
+
+    def source_function(self, function_id):
+        self._index(function_id, self.table_count('functionRecordNumbers'), 'function')
+        data = self.table('sourceFunctions')
+        if not data or function_id < self.closure_first:
+            return function_id
+        index = function_id - self.closure_first
+        base, position = self._unpack('<II', data, index // 32 * 8, 'source function group')
+        entry = index % 32
+        if position & 0x80000000:
+            result = self._u32(data, ((position & 0x7fffffff) + entry) * 4, 'source function list')
+        elif not entry:
+            result = base
+        else:
+            word_index, bit = divmod(position, 32)
+            bits = self._u32(data, word_index * 4, 'source function bitmap') & (0xffffffff << bit & 0xffffffff)
+            left = entry
+            while bits.bit_count() < left:
+                left -= bits.bit_count()
+                word_index += 1
+                bits = self._u32(data, word_index * 4, 'source function bitmap')
+            for _ in range(left - 1):
+                bits &= bits - 1
+            one = word_index * 32 + (bits & -bits).bit_length() - 1
+            result = base + one - position - (entry - 1)
+        self._index(result, self.table_count('functionRecordNumbers'), 'source function')
+        return result
+
+    def closure(self, number):
+        """Resolve a closure number, not a FunctionID or an allocation row."""
+        self._index(number, self.closure_end - self.closure_first, 'closure number')
+        function_id = self.closure_first + number
+        at = (function_id - self.omitted_closure_words) * 8
+        word = self._unpack('<Q', self.section('ClosureWords'), at, 'closure word')[0]
+        offset = word & 0xffffffff
+        if (not word & (1 << 62) or ((word >> 32) & 0x3fffff) != number
+                or not 0 < offset < len(self.code)):
+            raise BunFormatError('AOT closure word has invalid identity or code offset')
+        return dict(number=number, function_id=function_id, word=word, code_offset=offset,
+            source_function=self.source_function(function_id), callable=not bool(word >> 63),
+            parameters=15 - ((word >> 58) & 15))
+
+    def functions(self):
+        """Return compiled code entries with their FunctionIDs and source FunctionIDs."""
+        if self._functions is not None:
+            return self._functions
+        count = self.function_count
+        data, starts = self.section('Functions'), self.section('FunctionStarts')
+        first, listed_count, recorded_count = self._unpack('<III', data, 0, 'function directory')
+        if recorded_count != count:
+            raise BunFormatError('AOT function directory count does not match the image')
+        group_word = 3 + (count if first == 0xffffffff else (count + 1) // 2)
+        list_word = group_word + (count + 31) // 32 * 3
+        place_count = 0 if first == 0xffffffff else first
+        numbers_at = (list_word + place_count) * 4
+        expected = numbers_at + (listed_count * 3 + 3) // 4 * 4
+        if len(data) != expected:
+            raise BunFormatError('AOT function directory has invalid lists')
+        starts_group_word = (count + 2) // 2
+        self._slice(starts, 0, (starts_group_word + (count + 32) // 32) * 4, 'function starts')
+        decoded_starts = []
+        for index in range(count):
+            group = self._u32(starts, (starts_group_word + index // 32) * 4, 'function start group')
+            if group & 0x80000000:
+                offset = self._u32(starts, (starts_group_word + (group & 0x7fffffff) + index % 32) * 4, 'wide function start')
+            else:
+                offset = group + self._unpack('<H', starts, index * 2, 'function step')[0]
+            if offset > len(self.code) or (decoded_starts and offset <= decoded_starts[-1]):
+                raise BunFormatError('AOT function starts are outside code or not increasing')
+            decoded_starts.append(offset)
+        functions_end = self._u32(self.image, 336, 'end of function code')
+        if functions_end > len(self.code) or (decoded_starts and functions_end <= decoded_starts[-1]):
+            raise BunFormatError('AOT function code end is outside code or before its last function')
+        decoded_starts.append(functions_end)
+        functions = []
+        for index in range(count):
+            mask, prior, side_base = self._unpack('<III', data, (group_word + index // 32 * 3) * 4, 'function group')
+            entry = index % 32
+            listed = (~mask & 0xffffffff) & ((1 << (entry + 1)) - 1)
+            if not listed:
+                raise BunFormatError('AOT function group omits its first number')
+            number_index = prior + listed.bit_count() - 1
+            self._index(number_index, listed_count, 'listed function number')
+            number = int.from_bytes(data[numbers_at + number_index * 3:numbers_at + number_index * 3 + 3], 'little') + entry - (listed.bit_length() - 1)
+            if first == 0xffffffff:
+                side_offset = self._u32(data, (3 + index) * 4, 'function side-table offset')
+            else:
+                step = self._unpack('<H', data, 12 + index * 2, 'function side-table step')[0]
+                if step & 0x8000:
+                    self._index(step & 0x7fff, place_count, 'listed side-table position')
+                    side_offset = self._u32(data, (list_word + (step & 0x7fff)) * 4, 'side-table position')
+                else:
+                    side_offset = side_base + step
+            self._index(side_offset, len(self.section('SideTables')), 'function side-table offset')
+            functions.append(dict(index=index, function_id=number,
+                source_function=self.source_function(number), start=decoded_starts[index],
+                end=decoded_starts[index + 1], side_table_offset=side_offset))
+        self._functions = tuple(functions)
+        self._function_starts = tuple(decoded_starts)
+        return self._functions
+
+    def function_at_code_offset(self, offset):
+        self._index(offset, len(self.code), 'code offset')
+        self.functions()
+        index = bisect.bisect_right(self._function_starts, offset) - 1
+        return self._functions[index] if 0 <= index < len(self._functions) else None
 
 
 # ---------------------------------------------------------------------------
@@ -1087,6 +1440,16 @@ class BunImage:
             return None
         off, length = self.compiled_program
         return self.blob[off:off + length]
+
+    @property
+    def compiled_program_records(self):
+        """Checked read-only JSC records, or None for a source-bearing graph."""
+        image = self.compiled_program_image
+        if image is None:
+            return None
+        if not hasattr(self, '_compiled_records'):
+            self._compiled_records = _CompiledProgramRecords(image)
+        return self._compiled_records
 
     def _parse_compiled_program(self, at):
         """Validate the compiled_program.rs record, without decoding engine data."""
