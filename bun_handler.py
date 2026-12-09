@@ -270,6 +270,32 @@ class _CompiledProgramRecords:
         'ObjectDefineProperty': 470, 'StringTrim': 562,
         'StringToLowerCase': 567, 'StringToUpperCase': 568,
     }
+    _STUB_FAMILIES = {
+        0: 'CallOperation', 1: 'TailCallOperation', 2: 'CallOperationPreservingRegisters',
+        3: 'ThrowAtSite', 4: 'ThrowAtFault', 5: 'HandleException',
+        6: 'HandleExceptionPreservingRegisters', 7: 'HandleExceptionAtPrologue',
+        8: 'ThrowStackOverflow', 12: 'PollAtPrologue', 13: 'PollAtPrologueWithoutCollecting',
+        14: 'PollAtLoop', 15: 'PollBeforeEntering', 18: 'AllocateCell',
+        28: 'NewClosure', 38: 'ValueIsTruthy', 148: 'CallValueCellWithoutThis',
+        227: 'CallMethodAtSite',
+    }
+
+    def stub_key(self, key):
+        """Decode StubKey fields; semantic family names require the known ABI."""
+        self._index(key, 1 << 64, 'stub key')
+        family = (key >> 55) - 1
+        if family < 0:
+            raise BunFormatError('AOT stub key has no family')
+        known = self.compiler_identity == self._X64_SCHEMA_IDENTITY
+        if known and (family >= 377 or (key >> 39 & 7) >= 4 or (key >> 33 & 63) > 16):
+            raise BunFormatError('AOT stub key has an invalid family, frame, or register')
+        name = self._STUB_FAMILIES.get(family) if known else None
+        return dict(family_number=family, family=name,
+                    never_returns=(3 <= family <= 8) if name is not None else None,
+                    form=key >> 48 & 127, count=key >> 42 & 63,
+                    caller_frame=key >> 39 & 7,
+                    operand_register=(key >> 33 & 63) - 1 if key >> 33 & 63 else None,
+                    immediate=key & 0xffffffff if key >> 32 & 1 else None)
 
     def runtime_operation_offset(self, name):
         """Return a known operation's runtime-table byte offset for this ABI."""
@@ -417,7 +443,8 @@ class _CompiledProgramRecords:
         for key, offset, call_convention in struct.iter_unpack('<QII', data):
             if offset >= len(self.code) or call_convention not in (0, 1):
                 raise BunFormatError('AOT stub address or call convention is invalid')
-            result.append(dict(key=key, offset=offset, uses_call_convention=bool(call_convention)))
+            result.append(dict(key=key, offset=offset, uses_call_convention=bool(call_convention),
+                               **self.stub_key(key)))
         return tuple(result)
 
     def runtime_type(self, type_number):

@@ -290,6 +290,12 @@ in the image; unfamiliar identities remain unsupported while generic record
 reads stay available. The operation definitions follow `AOTSchema.def`'s include
 order and [`AOTRuntimeTable.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/runtime/AOTRuntimeTable.h);
 the instance regions follow [`AOTInstanceLayout.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/runtime/AOTInstanceLayout.h).
+`stub_key()` and `stub_addresses()` also expose the key's family number, form,
+argument count, caller frame, optional register and immediate. Recognized family
+names and their `never_returns` property require that same compiler identity;
+unsupported family semantics are `None`. The key bit fields and exception/call
+families come from [`AOTStubKey.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/stubs/AOTStubKey.h)
+and the ordered includes in `AOTStubFamilies.def`.
 
 `can_handle()` returns false for compiled-program graphs because it tests
 source patchability. `source_modules()`, `read_source()`, every JavaScript

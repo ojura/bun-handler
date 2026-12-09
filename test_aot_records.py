@@ -213,6 +213,26 @@ class AotRecordTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             r.runtime_operation_offset('UndecodedOperation')
 
+    def test_stub_key_fields_and_nonreturning_identity(self):
+        data, _ = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        r = self.records(data)
+        key = (149 << 55) | (1 << 48) | (1 << 42)
+        call = r.stub_key(key)
+        self.assertEqual((call['family'], call['form'], call['count']), ('CallValueCellWithoutThis', 1, 1))
+        self.assertFalse(call['never_returns'])
+        unwind = r.stub_key(6 << 55)
+        self.assertEqual(unwind['family'], 'HandleException')
+        self.assertTrue(unwind['never_returns'])
+        raw = self.records().stub_key(6 << 55)
+        self.assertEqual(raw['family_number'], 5)
+        self.assertIsNone(raw['family'])
+        self.assertIsNone(raw['never_returns'])
+        immediate = r.stub_key((1 << 55) | (1 << 32) | 0x11b8)
+        self.assertEqual(immediate['immediate'], 0x11b8)
+        for key in (0, (378 << 55), (1 << 55) | (4 << 39), (1 << 55) | (17 << 33)):
+            with self.subTest(key=key), self.assertRaises(h.BunFormatError):
+                r.stub_key(key)
+
     def test_bad_program_table_bounds(self):
         directory = self.where['program'] + 68 + 5 * 8
         for at, value in ((directory, 0), (directory + 4, 0xffffffff)):
