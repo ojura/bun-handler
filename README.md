@@ -262,6 +262,14 @@ code = records.code[function['start']:function['end']]
 Allocation rows select allocation forms and object shapes. `record_layout()`
 returns an object's layout index separately from its shape; environment shapes
 use a different record format and are reported as unsupported by this method.
+`field_for_name(shape, name_number)` joins a compiled field-table row and column
+with its referenced field record. It checks row extents, the compact record
+index, and the matching retained name; absent fields or names without a column
+return `None`. The result preserves `table_form`, `table_operand`, `table_entry`,
+`table_index`, and `table_record_flags` separately from the field's representation
+and offset. Consumers interpreting a fast table load must check that the form
+and operand agree with that field's storage. The format is defined by
+[`AOTFieldTable.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/object/AOTFieldTable.h).
 `runtime_type()` reads field type tests, including exact closure-number tests.
 `closure()` accepts a closure number and returns its distinct FunctionID, source
 FunctionID, and code entry. `functions()` returns every compiled entry and its

@@ -85,6 +85,15 @@ def rename_first_storage(data):
 
 
 class LinkedBuiltinTests(unittest.TestCase):
+    def test_section_offsets_use_the_checked_image_directory(self):
+        data, where = image_fixture()
+        records = h._CompiledProgramRecords(data)
+        for name, offset in where['sections'].items():
+            self.assertEqual(records.section_offset(name), offset)
+            self.assertEqual(records.section(name), data[offset:offset + len(records.section(name))])
+        with self.assertRaises(KeyError):
+            records.section_offset('UnknownSection')
+
     def test_prepare_proxy_allocation_uses_the_checked_runtime_abi(self):
         data, _ = image_fixture(compiler_identity=IDENTITY)
         self.assertEqual(h._CompiledProgramRecords(data).runtime_operation_offset('PrepareProxyAllocation'), 0xf40)

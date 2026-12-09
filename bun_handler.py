@@ -157,7 +157,8 @@ class _CompiledProgramRecords:
     # tables remain opaque; consumers do not duplicate this format directory.
     TABLES = {
         'types': (0, 4), 'layouts': (2, 4), 'allocationRows': (5, 6),
-        'allocationForms': (6, 10), 'returnedCaptures': (22, 8),
+        'allocationForms': (6, 10), 'fieldTable': (10, 4),
+        'fieldRecordIndices': (11, 2), 'returnedCaptures': (22, 8),
         'keyedLookups': (23, 8), 'functionRecordNumbers': (29, 1),
         'sourceFunctions': (32, 4), 'data': (57, 8), 'builtinCells': (59, 4),
         'constantAndUnlockedBuiltinMembers': (61, 4), 'modules': (66, 40),
@@ -262,6 +263,7 @@ class _CompiledProgramRecords:
             raise BunFormatError('AOT string-header table has an incomplete record')
         self._functions = None
         self._function_starts = None
+        self._field_table_dimensions = None
 
     # Runtime-operation ordinals are schema ABI, not image-format versioning.
     # This identity is the image's existing compiler compatibility identity,
@@ -272,6 +274,10 @@ class _CompiledProgramRecords:
         'NewClosureSlow': 53, 'ToString': 146, 'ToBoolean': 147,
         'GetPropertyEnumerator': 194, 'EnumeratorNext': 195, 'BuiltinCell': 265,
         'ThrowStackOverflowError': 242, 'PollBeforeEntering': 259,
+        'GetByValAndCache': 347, 'GetByValGeneric': 374,
+        # AOTRuntimeTable.h places this operation after 623 schema operations
+        # and two reserved engine operations. It has no RuntimeOperation enum.
+        'LookupExceptionHandler': 625,
         'ObjectDefineProperty': 470, 'ObjectCreate': 473, 'PrepareProxyAllocation': 488, 'StringTrim': 562,
         'StringToLowerCase': 567, 'StringToUpperCase': 568,
     }
@@ -465,6 +471,10 @@ class _CompiledProgramRecords:
         """Return the immutable bytes of an image section."""
         return self._sections[name]
 
+    def section_offset(self, name):
+        """Return the checked section offset relative to the image header."""
+        return self._section_offsets[name]
+
     def table(self, name):
         """Return a checked immutable program table with the documented record size."""
         return self._tables[name]
@@ -529,6 +539,60 @@ class _CompiledProgramRecords:
         return dict(shape=shape, index=index, kind=self.LAYOUT_KINDS[kind], size=size,
             flags=flags, offset=offset, fields=tuple(fields), orders=orders,
             order_offset=order_offset, references_offset=references)
+
+    def field_for_name(self, shape, name_number):
+        """Join a compiled field-table lookup to its retained object field.
+
+        Names without a table column and absent fields return None. The result
+        contains the record fields plus table_entry, table_form, table_operand,
+        table_index, and table_record_flags. These are distinct representations:
+        a consumer interpreting a fast table load must check its form/operand
+        against the record's storage representation and offset.
+        """
+        self._index(shape, self.shape_count + 1, 'field-table shape')
+        self._index(name_number, 1 << 32, 'field-table name')
+        if not shape:
+            raise BunFormatError('AOT field-table shape zero has no row')
+        if shape >= self.first_environment_shape:
+            raise NotImplementedError('AOT environment shapes have no field-table row')
+        if self._field_table_dimensions is None:
+            rows, columns = self._unpack('<II', self._program, 40, 'field-table dimensions')
+            words = self.table_count('fieldTable')
+            count = self.table_count('fieldRecordIndices')
+            if (not self.first_environment_shape or rows != self.first_environment_shape - 1
+                    or columns > 65536 or rows > words or count != words - rows):
+                raise BunFormatError('AOT field-table dimensions do not match its records')
+            row_data = self.table('fieldTable')[:rows * 4]
+            for (row,) in struct.iter_unpack('<I', row_data):
+                if row > count or columns > count - row:
+                    raise BunFormatError('AOT field-table row exceeds its entries')
+            self._field_table_dimensions = rows, columns
+        rows, columns = self._field_table_dimensions
+        if not 0 < name_number < columns:
+            return None
+        row = self._u32(self.table('fieldTable'), (rows - shape) * 4, 'field-table row')
+        index = row + name_number
+        entry = self._u32(self.table('fieldTable'), (rows + index) * 4, 'field-table entry')
+        layout = self.record_layout(shape)
+        fields = layout['fields'] if layout else ()
+        if entry >> 16 != name_number:
+            if any(field['name_number'] == name_number for field in fields):
+                raise BunFormatError('AOT field-table entry omits a retained field')
+            return None
+        record = self._unpack('<H', self.table('fieldRecordIndices'), index * 2,
+                              'field-table record index')[0]
+        field_index = record & 0x1fff
+        self._index(field_index, len(fields), 'field-table record')
+        field = fields[field_index]
+        if field['name_number'] != name_number:
+            raise BunFormatError('AOT field-table entry and record names disagree')
+        forms = ('inline_value', 'inline_int32', 'inline_narrow_cell', 'out_of_line_value', 'field')
+        form = entry >> 13 & 7
+        if form >= len(forms):
+            raise BunFormatError('AOT field-table entry has an invalid form')
+        return dict(field, table_entry=entry, table_form=forms[form],
+                    table_operand=entry & 0x1fff, table_index=index,
+                    table_record_flags=record & 0xe000)
 
     def environment_layout(self, shape):
         """Decode the EnvironmentData format used by environment-like shapes.
