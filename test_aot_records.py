@@ -5,7 +5,7 @@ import unittest
 import bun_handler as h
 
 
-def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), identifiers=(), slot_handlers=(), compiler_identity=bytes(16), closure_count=2):
+def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), identifiers=(), other_identifiers=(), slot_handlers=(), compiler_identity=bytes(16), closure_count=2):
     sections = {name: b'' for name in h._CompiledProgramRecords.SECTION_NAMES}
     program = bytearray(1600)
     struct.pack_into('<II', program, 0, 0x44505943, 0)
@@ -49,15 +49,18 @@ def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), 
     raw = text.encode('utf-16-le')
     sections['Text'] = raw
     sections['NamesOfSites'] = struct.pack(f'<{len(sites)}H', *sites)
-    sections['Identifiers'] = bytes(identifiers)
+    sections['Identifiers'] = (bytes(identifiers) + bytes(-len(identifiers) % 4)
+                               + b''.join(struct.pack('<II', *row) for row in other_identifiers))
     sections['SlotHandlers'] = struct.pack(f'<{len(slot_handlers)}I', *slot_handlers)
-    sections['StringHeaders'] = bytes(48)
+    sections['StringHeaders'] = bytes(max(2, len(identifiers)) * 24)
     out = bytearray(576)
     out[:8] = h.BUN_COMPILED_PROGRAM_MAGIC
     out[16:32] = compiler_identity
     struct.pack_into('<I', out, 72, 5)
     struct.pack_into('<I', out, 328, 2)
     struct.pack_into('<I', out, 336, 24)
+    struct.pack_into('<7I', out, 0x224, 2, closure_count, len(identifiers),
+                     max(2, len(identifiers)), 0, 0, 0)
     offsets = {}
     for index, name in enumerate(h._CompiledProgramRecords.SECTION_NAMES):
         out.extend(bytes(-len(out) % 16))
@@ -274,6 +277,39 @@ class AotRecordTests(unittest.TestCase):
                 records.identifier_kind(number)
         with self.assertRaises(NotImplementedError):
             self.records().identifier_kind(0)
+
+    def test_identifier_count_excludes_padding_and_other_identifier_records(self):
+        data, _ = image_fixture(identifiers=(0, 1), other_identifiers=((1, 2),),
+                                compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        records = self.records(data)
+        self.assertEqual(len(records.section('Identifiers')), 12)
+        self.assertEqual(records.identifier_count(), 2)
+        self.assertEqual(records.identifier_kind(1), 'engine_private_name')
+        for number in range(2, 12):
+            with self.subTest(number=number), self.assertRaises(h.BunFormatError):
+                records.identifier_kind(number)
+        layout = records.instance_layout()
+        self.assertEqual((layout['program_identifiers'], layout['size_of_program_identifiers'],
+                          layout['identifier_header_size']), (0x1a80, 0x1a88, 24))
+
+    def test_identifier_count_rejects_wrong_ranges_or_overlapping_header_tail(self):
+        data, where = image_fixture(identifiers=(0, 0),
+                                   compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        mutations = ((0x224, 1), (0x228, 1), (0x22c, 3), (0x22c, 0xffffffff),
+                     (0x230, 1), (0x230, 3),
+                     (112 + h._CompiledProgramRecords.SECTION_NAMES.index('Identifiers') * 8 + 4, 3))
+        for offset, value in mutations:
+            with self.subTest(offset=offset, value=value), self.assertRaises(h.BunFormatError):
+                self.records(change(data, offset, '<I', value)).identifier_count()
+        # The generic prefix remains readable, but the ABI tail cannot alias
+        # a named image section when exposing its additional number ranges.
+        aliased = self.records(change(data, 112, '<I', 0x230))
+        with self.assertRaises(h.BunFormatError):
+            aliased.identifier_count()
+        with self.assertRaises(NotImplementedError):
+            self.records().identifier_count()
+        with self.assertRaisesRegex(NotImplementedError, 'image form'):
+            self.records(change(data, 93, '<B', 1)).identifier_count()
 
     def test_recorded_options_and_admitted_code_flags(self):
         data, _ = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)

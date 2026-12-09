@@ -268,6 +268,7 @@ class _CompiledProgramRecords:
         self._field_table_dimensions = None
         self._closure_cells_checked = False
         self._large_closure_counts = None
+        self._identifier_count = None
 
     # Runtime-operation ordinals are schema ABI, not image-format versioning.
     # This identity is the image's existing compiler compatibility identity,
@@ -458,7 +459,9 @@ class _CompiledProgramRecords:
         indices = up(site_base + sites * 16, 16384)
         return dict(statics=-(1024 * 1024 + up(max(statics, 1), 65536)), string_cells=384 * 1024,
                     builtin_cells_pointer=-24, slim_closure_headers=(0x40, 0x48), closure_cells=0x50,
-                    program_tables=0x1a78, closure_fact_numbers=0x1ae0, closure_facts=0x1b08,
+                    program_tables=0x1a78, program_identifiers=0x1a80,
+                    size_of_program_identifiers=0x1a88, identifier_header_size=24,
+                    closure_fact_numbers=0x1ae0, closure_facts=0x1b08,
                     global_bindings=global_base, method_table=method_base,
                     site_caches=site_base, site_answer_indices=indices,
                     number_of_sites=sites, end=up(indices + sites * 2, 16384))
@@ -677,12 +680,44 @@ class _CompiledProgramRecords:
             raise BunFormatError('AOT key-order entry exceeds its encoded range')
         return entries
 
+    def identifier_count(self):
+        """Return the identifier prefix count for the checked absolute-image ABI.
+
+        ImageHeader's ABI-dependent tail follows 651 runtime-entry bits and
+        twenty stub-frame return sites. The Identifiers section then holds
+        this many kind bytes, padding to four bytes, and optional eight-byte
+        ImageOtherIdentifier records. Its whole byte length is not the count.
+        Instance::sizeOfProgramIdentifiers is this count times the 24-byte
+        UniquedStringImpl header size; programIdentifiers points at StringHeaders.
+        """
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT identifier-count ABI identity')
+        if self.recorded_options()['image_form'] != 'absolute':
+            raise NotImplementedError('unsupported AOT identifier-header image form')
+        if self._identifier_count is None:
+            # 380-byte fixed prefix + ceil(651/32)*4 + 20*4 + stub-count word.
+            numbers_offset, header_end = 0x224, 0x240
+            self._slice(self.image, 0, header_end, 'ABI image header')
+            if any(self.section_offset(name) < header_end for name in self.SECTION_NAMES):
+                raise BunFormatError('AOT section overlaps the ABI image-header tail')
+            shapes, closures, count, headers = self._unpack(
+                '<4I', self.image, numbers_offset, 'image number ranges')
+            if shapes != self.shape_count or closures != self.closure_end - self.closure_first:
+                raise BunFormatError('AOT image number ranges disagree with program tables')
+            data_size = len(self.section('Identifiers'))
+            other_offset = (count + 3) & ~3
+            if (count > headers or headers > len(self.section('StringHeaders')) // 24
+                    or other_offset > data_size or (data_size - other_offset) % 8):
+                raise BunFormatError('AOT identifier prefix or auxiliary table has an invalid extent')
+            self._identifier_count = count
+        return self._identifier_count
+
     def identifier_kind(self, number):
         """Return the retained PropertyKeyKind for an image identifier."""
         if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
             raise NotImplementedError('unsupported AOT identifier-kind ABI identity')
         data = self.section('Identifiers')
-        self._index(number, len(data), 'identifier kind')
+        self._index(number, self.identifier_count(), 'identifier kind')
         kinds = ('text', 'engine_private_name', 'private_name', 'well_known_symbol',
                  'created_symbol', 'module_private_name', 'registered_symbol')
         kind = data[number] & 7
