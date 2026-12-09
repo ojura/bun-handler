@@ -282,6 +282,7 @@ class _CompiledProgramRecords:
         'GetPropertyEnumerator': 194, 'EnumeratorNext': 195, 'BuiltinCell': 265, 'SingletonClosure': 273,
         'ThrowStackOverflowError': 242, 'PollBeforeEntering': 259,
         'GetById': 312, 'GetByIdAndCache': 321, 'FillSiteAnswers': 324,
+        'GetGlobalBinding': 340, 'GetGlobalObjectBinding': 341,
         'GetByValAndCache': 347, 'GetByValGeneric': 374, 'NewSet': 393, 'SetAdd': 399,
         # AOTRuntimeTable.h places this operation after 623 schema operations
         # and two reserved engine operations. It has no RuntimeOperation enum.

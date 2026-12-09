@@ -325,6 +325,7 @@ class AotRecordTests(unittest.TestCase):
                              ('LookupExceptionHandler', 0x1388), ('SingletonClosure', 0x888),
                              ('PrepareBoundFunctionAllocation', 0xf38), ('GetById', 0x9c0),
                              ('GetByIdAndCache', 0xa08), ('FillSiteAnswers', 0xa20),
+                             ('GetGlobalBinding', 0xaa0), ('GetGlobalObjectBinding', 0xaa8),
                              ('StringOfAnyValue', 0xdc0), ('StringImplsAreEqual', 0x10f0),
                              ('StringsAreEqual', 0x1188), ('RegExpTest', 0x1200),
                              ('RegExpTestBoxed', 0x1218), ('NewRegExpLiteral', 0x1250),
