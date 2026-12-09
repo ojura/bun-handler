@@ -288,6 +288,7 @@ class _CompiledProgramRecords:
         'PrepareBoundFunctionAllocation': 487, 'PrepareProxyAllocation': 488,
         'StringImplsAreEqual': 542, 'StringsAreEqual': 561, 'StringTrim': 562,
         'StringToLowerCase': 567, 'StringToUpperCase': 568,
+        'RegExpTest': 576, 'RegExpTestBoxed': 579,
         'NewRegExpLiteral': 586, 'SharedRegExpLiteral': 587, 'CopyOfSharedRegExpLiteral': 588,
     }
     _STUB_FAMILIES = {

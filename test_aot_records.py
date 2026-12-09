@@ -326,7 +326,8 @@ class AotRecordTests(unittest.TestCase):
                              ('PrepareBoundFunctionAllocation', 0xf38), ('GetById', 0x9c0),
                              ('GetByIdAndCache', 0xa08), ('FillSiteAnswers', 0xa20),
                              ('StringOfAnyValue', 0xdc0), ('StringImplsAreEqual', 0x10f0),
-                             ('StringsAreEqual', 0x1188), ('NewRegExpLiteral', 0x1250),
+                             ('StringsAreEqual', 0x1188), ('RegExpTest', 0x1200),
+                             ('RegExpTestBoxed', 0x1218), ('NewRegExpLiteral', 0x1250),
                              ('SharedRegExpLiteral', 0x1258), ('CopyOfSharedRegExpLiteral', 0x1260)):
             self.assertEqual(r.runtime_operation_offset(name), offset)
             with self.assertRaises(NotImplementedError):
