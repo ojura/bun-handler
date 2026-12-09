@@ -274,6 +274,11 @@ and operand agree with that field's storage. The format is defined by
 `closure()` accepts a closure number and returns its distinct FunctionID, source
 FunctionID, and code entry. `functions()` returns every compiled entry and its
 code interval. `stub_addresses()` returns recorded stub keys and code offsets.
+The explicit-address `BunImage.builtin_table_at(address)` view also exposes the
+retained `locked_objects` and `locked_members` ID lists and each row's decoded
+`flag_names`. Whole-object locking and member locking are separate facts; the
+view reports them for a consumer that establishes runtime ownership and applies
+the recorded admission/open-name policy.
 The exposed code, sections and table bytes are immutable. These records support
 static analysis; application-level parser semantics remain the consumer's task.
 
@@ -291,6 +296,8 @@ the program-table directory.
 32-bit identifier form in `NamesOfSites`. `site_number_from_instance_offset()`
 converts a native index-of-site-answers displacement using the image's recorded
 instance sizes. `instance_layout()` exposes the corresponding region offsets.
+`recorded_options()` decodes the retained compilation options, including the
+`inspector` and `replaced_builtins` admission flags read by `Instance::options()`.
 `runtime_operation_offset()` exposes the decoded runtime operation byte offsets
 used by allocation, conversion and property-definition helpers. Instance ABI and
 runtime-operation lookups require the compiler compatibility identity retained

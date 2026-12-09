@@ -234,6 +234,21 @@ class AotRecordTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             r.runtime_operation_offset('UndecodedOperation')
 
+    def test_recorded_options_and_admitted_code_flags(self):
+        data, _ = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        for admitted, names in ((0, ()), (1, ('inspector',)), (2, ('replaced_builtins',)),
+                                (3, ('inspector', 'replaced_builtins'))):
+            value = change(data, 80, '<Q8B', 31, 1, 0, 1, 1, admitted, 0, 1, 0)
+            result = self.records(value).recorded_options()
+            self.assertEqual(result, dict(target_features=31, validates=True, omits_function_source=False,
+                architecture='x86_64', reference_width='narrow', admitted_code=names,
+                image_form='absolute', verifies_fast_path_answers=True))
+        with self.assertRaisesRegex(NotImplementedError, 'ABI identity'):
+            self.records().recorded_options()
+        for offset, value in ((88, 2), (89, 2), (90, 2), (91, 2), (92, 4), (93, 2), (94, 2), (95, 1)):
+            with self.subTest(offset=offset), self.assertRaises(h.BunFormatError):
+                self.records(change(data, offset, '<B', value)).recorded_options()
+
     def test_slot_handler_table_identity_absence_and_instance_offsets(self):
         slots = [0xffffffff] * (22 * 28)
         slots[4 * 28 + 8] = 16

@@ -94,6 +94,29 @@ class LinkedBuiltinTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             records.section_offset('UnknownSection')
 
+    def test_whole_object_lock_list_and_row_flags_are_distinct(self):
+        data = bytearray(fixture())
+        struct.pack_into('<QQ', data, 0x1100 + 584, 0x401948, 1)
+        struct.pack_into('<H', data, 0x1948, 3)
+        struct.pack_into('<H', data, 0x1500 + 3 * 40 + 6, 5)
+        result = view(bytes(data))
+        self.assertEqual(result.locked_objects, (3,))
+        self.assertEqual(result.builtin(3)['flag_names'], ('lists_all_members', 'is_locked_object'))
+        self.assertFalse(result.builtin(3)['table_locked'])
+        # The decoder reports both retained facts. A consumer establishing a
+        # runtime lock must require the appropriate row flag AND list entry.
+        changed = view(change(bytes(data), 0x1500 + 3 * 40 + 6, '<H', 0))
+        self.assertEqual(changed.locked_objects, (3,))
+        self.assertEqual(changed.builtin(3)['flag_names'], ())
+        for ids in ((5,), (3, 3), (3, 1)):
+            bad = bytearray(data)
+            struct.pack_into('<Q', bad, 0x1100 + 584 + 8, len(ids))
+            struct.pack_into(f'<{len(ids)}H', bad, 0x1948, *ids)
+            with self.subTest(ids=ids), self.assertRaises(h.BunFormatError):
+                view(bytes(bad))
+        with self.assertRaises(h.BunFormatError):
+            view(change(bytes(data), 0x1100 + 584, '<Q', 0x500000))
+
     def test_prepare_proxy_allocation_uses_the_checked_runtime_abi(self):
         data, _ = image_fixture(compiler_identity=IDENTITY)
         self.assertEqual(h._CompiledProgramRecords(data).runtime_operation_offset('PrepareProxyAllocation'), 0xf40)

@@ -410,6 +410,24 @@ class _CompiledProgramRecords:
         return dict(closure_number=number, captures=count, slim=slim,
                     executable=executable, allocation=allocation)
 
+    def recorded_options(self):
+        """Decode the retained options used directly by Instance::options()."""
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT recorded-options ABI identity')
+        features, validates, omits_source, architecture, reference_width, admitted, image_form, verifies, reserved = self._unpack(
+            '<Q8B', self.image, 80, 'recorded options')
+        if (validates > 1 or omits_source > 1 or architecture > 1 or reference_width > 1
+                or admitted & ~3 or image_form > 1 or verifies > 1 or reserved):
+            raise BunFormatError('AOT recorded options contain invalid flags or enums')
+        return dict(target_features=features, validates=bool(validates),
+                    omits_function_source=bool(omits_source),
+                    architecture=('arm64', 'x86_64')[architecture],
+                    reference_width=('wide', 'narrow')[reference_width],
+                    admitted_code=tuple(name for bit, name in enumerate(('inspector', 'replaced_builtins'))
+                                        if admitted & (1 << bit)),
+                    image_form=('absolute', 'position_independent')[image_form],
+                    verifies_fast_path_answers=bool(verifies))
+
     def runtime_operation_offset(self, name):
         """Return a known operation's runtime-table byte offset for this ABI."""
         if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
@@ -1390,6 +1408,10 @@ class _LinkedBuiltinTable:
     KINDS = ('namespace', 'constructor', 'function', 'prototype', 'method',
              'accessor', 'data_property', 'constant', 'native_binding')
     MUTABILITIES = ('changes_on_its_own', 'constant_unless_written', 'always_locked')
+    FLAGS = ('lists_all_members', 'is_global_object', 'is_locked_object', 'requires_holder_as_this',
+             'is_deterministic', 'has_private_alias', 'is_own_property_of_instances', 'is_lazily_created',
+             'starts_instance', 'loads_module_by_name', 'evaluates_text', 'runs_unseen_code',
+             'is_compiler_helper', 'is_default_export', 'has_locked_members', 'is_closed_to_other_names')
 
     def __init__(self, elf, compiler_identity, address):
         if compiler_identity != _CompiledProgramRecords._X64_SCHEMA_IDENTITY:
@@ -1431,6 +1453,7 @@ class _LinkedBuiltinTable:
         self.offset = selected['offset']
         self._rows, self._names = selected['rows'], selected['names']
         self.locked_members = selected['locked']
+        self.locked_objects = selected['locked_objects']
         self._closed, self._opened = selected['closed'], selected['opened']
         self._paths = {row['path']: row['number'] for row in self._rows}
 
@@ -1542,6 +1565,7 @@ class _LinkedBuiltinTable:
                 origin=('engine', 'host')[origin], scope=('realm', 'module')[scope],
                 mutability=self.MUTABILITIES[mutability], prototype_link=prototype,
                 platforms=platforms, flags=flags, marks=marks,
+                flag_names=tuple(name for bit, name in enumerate(self.FLAGS) if flags & (1 << bit)),
                 holder=None if holder == 65535 else holder,
                 name=all_names[name], name_number=name,
                 inherits_from=None if inherits == 65535 else inherits,
@@ -1577,6 +1601,7 @@ class _LinkedBuiltinTable:
         if len({row['path'] for row in rows}) != count:
             raise BunFormatError('AOT builtin paths are ambiguous')
         qualified = self._ids(offset + 216, count, 'qualified builtin tokens')
+        locked_objects = self._ids(offset + 584, count, 'locked builtin objects')
         locked = self._ids(offset + 648, count, 'locked builtin members')
         token_hash = 0x811c9dc5
         for row in rows:
@@ -1614,7 +1639,7 @@ class _LinkedBuiltinTable:
                 return tuple(all_names[x] for x in ids)
             closed[holder], opened[holder] = keys(address, length), keys(address2, length2)
         return dict(offset=offset, rows=tuple(rows), names=all_names, locked=locked,
-                    closed=closed, opened=opened, token_hash=token_hash)
+                    locked_objects=locked_objects, closed=closed, opened=opened, token_hash=token_hash)
 
     def builtin(self, number):
         _CompiledProgramRecords._index(number, len(self._rows), 'runtime builtin')
