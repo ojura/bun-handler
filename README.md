@@ -289,6 +289,28 @@ retained `locked_objects` and `locked_members` ID lists and each row's decoded
 `flag_names`. Whole-object locking and member locking are separate facts; the
 view reports them for a consumer that establishes runtime ownership and applies
 the recorded admission/open-name policy.
+`BunImage.native_class_info_at(address)` decodes a caller-selected native
+ClassInfo, including its parent, public static-property table, type range and
+method pointers. `native_property_table_at(address)` returns the declared ASCII
+keys, attributes, intrinsic bytes, raw union values and bounded hash chains.
+Both APIs check their full read-only ELF extents; `readonly_ranges` identifies
+the bytes a current-runtime consumer must compare with the mapped image. A
+consumer follows the current object's Structure/ClassInfo chain to establish
+ownership and interprets each union only after checking its attributes. These
+formats follow
+[`ClassInfo.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/runtime/ClassInfo.h),
+[`Lookup.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/runtime/Lookup.h)
+and
+[`PropertySlot.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/runtime/PropertySlot.h).
+`native_global_layout()` exposes the checked Structure and lazy-initializer
+fields. `native_intrinsic_number()` names supported creation identities from
+[`Intrinsic.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/runtime/Intrinsic.h).
+The creation intrinsic and a current executable's tag are separate: the
+no-JIT trampoline in
+[`VM.cpp`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/runtime/VM.cpp)
+can replace that tag with NoIntrinsic. These native accessors require the known
+compiler compatibility identity and leave current function/callback joins to
+the consumer.
 The exposed code, sections and table bytes are immutable. These records support
 static analysis; application-level parser semantics remain the consumer's task.
 

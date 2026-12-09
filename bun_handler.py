@@ -351,6 +351,35 @@ class _CompiledProgramRecords:
                     boxed_call_native_function_offset=0, boxed_call_targets_offset=8,
                     boxed_call_target_count=5)
 
+    def native_global_layout(self):
+        """Return the checked native realm, class-table and lazy-field ABI.
+
+        ClassInfo/Lookup describe native engine fields; a caller must join
+        their addresses to the current realm before assigning ownership.
+        """
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT native-global ABI identity')
+        return dict(global_object_type=0x40, structure_size=120,
+                    structure_id_offset=0, structure_id_nuked_bit=1,
+                    structure_cage_offset=-16, structure_realm_offset=48,
+                    structure_class_info_offset=88, class_info_size=248,
+                    class_info_parent_offset=16, class_info_table_offset=24,
+                    property_table_size=40, property_value_size=40,
+                    cell_property_attribute=1 << 11, dont_enum_attribute=1 << 2,
+                    lazy_tag=1, initializing_tag=2, initializer_size=24,
+                    initializer_vm_offset=0, initializer_owner_offset=8,
+                    initializer_property_offset=16)
+
+    def native_intrinsic_number(self, name):
+        """Read an engine semantic identity under the checked Intrinsic ABI.
+
+        A creation argument is distinct from a current executable tag: the
+        no-JIT native-call trampoline can discard the creation intrinsic.
+        """
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT native-intrinsic ABI identity')
+        return {'NoIntrinsic': 0, 'ParseIntIntrinsic': 185}[name]
+
     def native_string_layout(self):
         """Return checked StringImpl fields and public atom/symbol flags.
 
@@ -1694,6 +1723,141 @@ def _verify_reference_container(current, reference):
 
 
 
+class _NativeRuntimeMetadata:
+    """Read caller-selected ClassInfo and Lookup tables from native rodata."""
+
+    METHOD_NAMES = (
+        'destroy', 'get_call_data', 'get_construct_data', 'put', 'put_by_index',
+        'delete_property', 'delete_property_by_index', 'get_own_property_slot',
+        'get_own_property_slot_by_index', 'get_own_property_names',
+        'get_own_special_property_names', 'custom_has_instance',
+        'define_own_property', 'prevent_extensions', 'is_extensible',
+        'set_prototype', 'get_prototype', 'dump_to_stream', 'analyze_heap',
+        'estimated_size', 'visit_children_slot', 'visit_children_abstract',
+        'visit_output_constraints_slot', 'visit_output_constraints_abstract')
+
+    def __init__(self, elf, compiler_identity):
+        if compiler_identity != _CompiledProgramRecords._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported native ClassInfo/Lookup ABI identity')
+        if not isinstance(elf, Elf64) or elf.e_type != 2:
+            raise NotImplementedError('native class tables require a fixed-address x64 ELF')
+        self.elf = elf
+        self.ranges = []
+
+    def _read(self, address, size, label, alignment=8):
+        if type(address) is not int or address <= 0 or address % alignment:
+            raise BunFormatError(f'native {label} has an unaligned address')
+        try:
+            data = self.elf.virtual_bytes(address, size, flags=4)
+        except BunFormatError as error:
+            raise BunFormatError(f'native {label}: {error}') from None
+        self.ranges.append((address, size))
+        return data
+
+    def _text(self, address, size, label, *, nullable=False):
+        if nullable and not address and not size:
+            return None
+        if not 1 <= size <= 1 << 20:
+            raise BunFormatError(f'native {label} has an invalid ASCII extent')
+        raw = bytes(self._read(address, size, label, alignment=1))
+        if raw[-1] or b'\0' in raw[:-1]:
+            raise BunFormatError(f'native {label} has an invalid ASCII terminator')
+        try:
+            return raw[:-1].decode('ascii')
+        except UnicodeError:
+            raise BunFormatError(f'native {label} is not ASCII') from None
+
+    def class_info(self, address):
+        raw = self._read(address, 248, 'ClassInfo')
+        name_address, name_size, parent, table, snippet = struct.unpack_from('<5Q', raw)
+        first_type, last_type, has_range = struct.unpack_from('<3B', raw, 40)
+        if has_range not in (0, 1) or has_range and first_type > last_type:
+            raise BunFormatError('native ClassInfo has an invalid optional type range')
+        if parent and parent % 8 or table and table % 8:
+            raise BunFormatError('native ClassInfo has an unaligned linked table')
+        for target, size in ((parent, 248), (table, 40)):
+            if target:
+                self.elf.virtual_file_offset(target, size, flags=4)
+        methods = struct.unpack_from('<24Q', raw, 48)
+        for target in (snippet, *methods):
+            if target:
+                self.elf.virtual_file_offset(target, 1, flags=5)
+        static_size, resizable, visit_kind = struct.unpack_from('<IBB', raw, 240)
+        if resizable not in (0, 1):
+            raise BunFormatError('native ClassInfo has an invalid resizable flag')
+        name = self._text(name_address, name_size, 'class name')
+        return dict(address=address, name=name, name_address=name_address,
+                    name_size=name_size, parent=parent, static_properties=table,
+                    check_subclass=snippet,
+                    type_range=(first_type, last_type) if has_range else None,
+                    methods=dict(zip(self.METHOD_NAMES, methods)), static_size=static_size,
+                    is_resizable=bool(resizable), cell_visit_kind=visit_kind,
+                    readonly_ranges=tuple(dict.fromkeys(self.ranges)))
+
+
+    def property_table(self, address):
+        raw = self._read(address, 40, 'property table')
+        count, mask, seen_attributes = struct.unpack_from('<iiB', raw)
+        class_for_this, values, index_address = struct.unpack_from('<3Q', raw, 16)
+        if not 0 <= count <= 32768 or mask < 0 or (mask + 1) & mask:
+            raise BunFormatError('native property table has an invalid count or mask')
+        if class_for_this:
+            if class_for_this % 8:
+                raise BunFormatError('native property table has an unaligned class')
+            self.elf.virtual_file_offset(class_for_this, 248, flags=4)
+        if not count:
+            if values or index_address or mask:
+                raise BunFormatError('empty native property table retains an index')
+            rows, indices = (), ()
+        else:
+            storage = self._read(values, count * 40, 'property values')
+            rows, names = [], set()
+            for index in range(count):
+                at = index * 40
+                key, size, attributes, intrinsic = struct.unpack_from('<QQIB', storage, at)
+                payload = struct.unpack_from('<2Q', storage, at + 24)
+                name = self._text(key, size, 'property key', nullable=True)
+                if name is not None:
+                    if name in names:
+                        raise BunFormatError('native property table has duplicate public keys')
+                    names.add(name)
+                rows.append(dict(index=index, address=values + at, name=name,
+                                 name_address=key, name_size=size, attributes=attributes,
+                                 intrinsic=intrinsic, values=payload))
+            buckets = mask + 1
+            raw_index = self._read(index_address, buckets * 4, 'property hash buckets', alignment=2)
+            decoded = {i: pair for i, pair in enumerate(struct.iter_unpack('<hh', raw_index))}
+            # Extra collision records follow the bucket prefix. Their signed
+            # 16-bit next indices and the value count bound every traversal.
+            done = set()
+            for bucket in range(buckets):
+                visited, position = set(), bucket
+                while position != -1 and position not in done:
+                    if position in visited or position >= buckets + count:
+                        raise BunFormatError('native property hash chain is cyclic or out of bounds')
+                    visited.add(position)
+                    if position not in decoded:
+                        pair = self._read(index_address + position * 4, 4,
+                                          'property hash collision', alignment=2)
+                        decoded[position] = struct.unpack_from('<hh', pair)
+                    value, next_index = decoded[position]
+                    if not -1 <= value < count or next_index < -1:
+                        raise BunFormatError('native property hash index is out of bounds')
+                    if value == -1 and next_index != -1:
+                        raise BunFormatError('empty native property bucket has a successor')
+                    position = next_index
+                done.update(visited)
+            index_count = max(decoded) + 1
+            full_index = self._read(index_address, index_count * 4, 'property hash index', alignment=2)
+            indices = tuple(struct.iter_unpack('<hh', full_index))
+            rows = tuple(rows)
+        return dict(address=address, count=count, index_mask=mask,
+                    seen_attributes=seen_attributes, class_for_this=class_for_this,
+                    values_address=values, index_address=index_address,
+                    rows=rows, indices=indices,
+                    readonly_ranges=tuple(dict.fromkeys(self.ranges)))
+
+
 class _LinkedBuiltinTable:
     """Decode BuiltinTableData at a caller-supplied virtual address.
 
@@ -2386,6 +2550,24 @@ class BunImage:
         if records is None:
             raise NotImplementedError("linked builtin records require a compiled program")
         return _LinkedBuiltinTable(self.elf, records.compiler_identity, address)
+
+    def native_class_info_at(self, address):
+        """Decode an explicit ClassInfo address; current ownership is external."""
+        records = self.compiled_program_records
+        if records is None:
+            raise NotImplementedError('native ClassInfo requires a compiled program')
+        return _NativeRuntimeMetadata(self.elf, records.compiler_identity).class_info(address)
+
+    def native_property_table_at(self, address):
+        """Decode native public-key declarations and their checked hash links.
+
+        The rows describe engine properties. Current object fields and the
+        owning ClassInfo chain remain separate application-level observations.
+        """
+        records = self.compiled_program_records
+        if records is None:
+            raise NotImplementedError('native property tables require a compiled program')
+        return _NativeRuntimeMetadata(self.elf, records.compiler_identity).property_table(address)
 
     def _parse_compiled_program(self, at):
         """Validate the compiled_program.rs record, without decoding engine data."""
