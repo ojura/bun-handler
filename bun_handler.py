@@ -1845,6 +1845,18 @@ class _NativeRuntimeMetadata:
                         raise BunFormatError('native property hash index is out of bounds')
                     if value == -1 and next_index != -1:
                         raise BunFormatError('empty native property bucket has a successor')
+                    if next_index != -1:
+                        if next_index >= buckets + count:
+                            raise BunFormatError('native property hash successor is out of bounds')
+                        if next_index not in decoded:
+                            pair = self._read(index_address + next_index * 4, 4,
+                                              'property hash collision', alignment=2)
+                            decoded[next_index] = struct.unpack_from('<hh', pair)
+                        # Lookup::entry only permits an absent value at the
+                        # initial bucket. A successor is indexed immediately,
+                        # including one reached through an earlier root.
+                        if not 0 <= decoded[next_index][0] < count:
+                            raise BunFormatError('native property hash successor has no value')
                     position = next_index
                 done.update(visited)
             index_count = max(decoded) + 1

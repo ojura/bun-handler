@@ -142,6 +142,13 @@ class NativeClassInfoTests(unittest.TestCase):
         with self.assertRaises(h.BunFormatError):
             view(bytes(data)).property_table(0x401400)
 
+    def test_hash_successors_cannot_select_an_empty_bucket(self):
+        for offset, pair in ((0x1810, (-1, -1)), (0x1800, (0, 2)),
+                             (0x180c, (0, 2))):
+            with self.subTest(offset=offset, pair=pair), self.assertRaises(h.BunFormatError):
+                view(change(fixture(), offset, '<hh', *pair)).property_table(0x401400)
+        self.assertEqual(view().property_table(0x401400)['indices'][2], (-1, -1))
+
     def test_null_keys_and_empty_table_have_distinct_forms(self):
         data = change(fixture(), 0x1528, '<QQ', 0, 0)
         self.assertIsNone(view(data).property_table(0x401400)['rows'][1]['name'])
