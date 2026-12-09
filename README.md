@@ -272,7 +272,17 @@ and operand agree with that field's storage. The format is defined by
 [`AOTFieldTable.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/object/AOTFieldTable.h).
 `runtime_type()` reads field type tests, including exact closure-number tests.
 `closure()` accepts a closure number and returns its distinct FunctionID, source
-FunctionID, and code entry. `functions()` returns every compiled entry and its
+FunctionID, and code entry. `closure_cell_number()` decodes the retained sparse
+singleton-cell map; zero denotes an uncached closure. `closure_facts()` returns
+retained function-kind flags, declared length and capture counts, following the
+compact and large-count forms in
+[`AOTFunctionData.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/object/AOTFunctionData.h).
+These describe construction metadata; current heap headers and properties are
+separate consumer inputs when a closure can reify or mutate.
+`key_order()` reads a retained field/extra-key order, with the object's active
+prefix count supplied by the consumer. `identifier_kind()` distinguishes public
+text keys from private names and symbols under the checked compiler ABI.
+`functions()` returns every compiled entry and its
 code interval. `stub_addresses()` returns recorded stub keys and code offsets.
 The explicit-address `BunImage.builtin_table_at(address)` view also exposes the
 retained `locked_objects` and `locked_members` ID lists and each row's decoded

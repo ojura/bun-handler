@@ -160,7 +160,9 @@ class _CompiledProgramRecords:
         'allocationForms': (6, 10), 'fieldTable': (10, 4),
         'fieldRecordIndices': (11, 2), 'returnedCaptures': (22, 8),
         'keyedLookups': (23, 8), 'functionRecordNumbers': (29, 1),
-        'sourceFunctions': (32, 4), 'data': (57, 8), 'builtinCells': (59, 4),
+        'sourceFunctions': (32, 4), 'closureFactNumbers': (34, 2), 'closureFacts': (35, 4),
+        'functionsWithLargeCounts': (36, 7), 'closureCells': (37, 4),
+        'data': (57, 8), 'builtinCells': (59, 4),
         'constantAndUnlockedBuiltinMembers': (61, 4), 'modules': (66, 40),
     }
     LAYOUT_KINDS = ('record', 'instance', 'container', 'environment', 'closure',
@@ -264,6 +266,8 @@ class _CompiledProgramRecords:
         self._functions = None
         self._function_starts = None
         self._field_table_dimensions = None
+        self._closure_cells_checked = False
+        self._large_closure_counts = None
 
     # Runtime-operation ordinals are schema ABI, not image-format versioning.
     # This identity is the image's existing compiler compatibility identity,
@@ -272,13 +276,14 @@ class _CompiledProgramRecords:
     _RUNTIME_OPERATIONS = {
         'SetLiteralPrototype': 20, 'AllocateSlow': 41, 'CopyDataProperties': 48, 'CopyObject': 49,
         'NewClosureSlow': 53, 'ToString': 146, 'ToBoolean': 147,
-        'GetPropertyEnumerator': 194, 'EnumeratorNext': 195, 'BuiltinCell': 265,
+        'GetPropertyEnumerator': 194, 'EnumeratorNext': 195, 'BuiltinCell': 265, 'SingletonClosure': 273,
         'ThrowStackOverflowError': 242, 'PollBeforeEntering': 259,
         'GetByValAndCache': 347, 'GetByValGeneric': 374,
         # AOTRuntimeTable.h places this operation after 623 schema operations
         # and two reserved engine operations. It has no RuntimeOperation enum.
         'LookupExceptionHandler': 625,
-        'ObjectDefineProperty': 470, 'ObjectCreate': 473, 'PrepareProxyAllocation': 488, 'StringTrim': 562,
+        'ObjectDefineProperty': 470, 'ObjectCreate': 473,
+        'PrepareBoundFunctionAllocation': 487, 'PrepareProxyAllocation': 488, 'StringTrim': 562,
         'StringToLowerCase': 567, 'StringToUpperCase': 568,
     }
     _STUB_FAMILIES = {
@@ -450,7 +455,8 @@ class _CompiledProgramRecords:
         site_base = method_base + up(methods, 16384)
         indices = up(site_base + sites * 16, 16384)
         return dict(statics=-(1024 * 1024 + up(max(statics, 1), 65536)), string_cells=384 * 1024,
-                    builtin_cells_pointer=-24, slim_closure_headers=(0x40, 0x48),
+                    builtin_cells_pointer=-24, slim_closure_headers=(0x40, 0x48), closure_cells=0x50,
+                    program_tables=0x1a78, closure_fact_numbers=0x1ae0, closure_facts=0x1b08,
                     global_bindings=global_base, method_table=method_base,
                     site_caches=site_base, site_answer_indices=indices,
                     number_of_sites=sites, end=up(indices + sites * 2, 16384))
@@ -519,6 +525,90 @@ class _CompiledProgramRecords:
         except UnicodeDecodeError as exc:
             raise BunFormatError('AOT string contains invalid UTF-16') from exc
 
+    def closure_cell_number(self, number):
+        """Decode the sparse singleton-cell index for a closure number.
+
+        Zero means that the image gives this closure no cached cell. Closure
+        numbers, function IDs, and cell indices remain separate namespaces.
+        """
+        count = self.closure_end - self.closure_first
+        self._index(number, count, 'closure-cell number')
+        table = self.table('closureCells')
+        groups = (count + 31) // 32
+        words = len(table) // 4
+        cells = self._u32(self._program, 48, 'closure-cell count')
+        if not self._closure_cells_checked:
+            self._slice(table, 0, groups * 8, 'closure-cell groups')
+            for group in range(groups):
+                present, first = self._unpack('<II', table, group * 8, 'closure-cell group')
+                if group == groups - 1 and count % 32 and present >> (count % 32):
+                    raise BunFormatError('AOT closure-cell group names an absent closure')
+                populated = present.bit_count()
+                if not populated:
+                    continue
+                if first & 0x80000000:
+                    at = first & 0x7fffffff
+                    if at > words or populated > words - at:
+                        raise BunFormatError('AOT listed closure-cell numbers exceed their table')
+                    values = self._unpack(f'<{populated}I', table, at * 4, 'listed closure-cell numbers')
+                    if any(value >= cells for value in values):
+                        raise BunFormatError('AOT closure-cell index exceeds the instance cell table')
+                elif first + populated > cells:
+                    raise BunFormatError('AOT closure-cell sequence exceeds the instance cell table')
+            self._closure_cells_checked = True
+        present, first = self._unpack('<II', table, number // 32 * 8, 'closure-cell group')
+        bit = 1 << (number % 32)
+        if not present & bit:
+            return 0
+        rank = (present & (bit - 1)).bit_count()
+        if first & 0x80000000:
+            return self._u32(table, ((first & 0x7fffffff) + rank) * 4, 'listed closure-cell number')
+        return first + rank
+
+    def closure_facts(self, number):
+        """Decode retained kind, parameter length, and capture counts."""
+        count = self.closure_end - self.closure_first
+        self._index(number, count, 'closure facts')
+        if self.table_count('closureFactNumbers') != count:
+            raise BunFormatError('AOT closure facts do not cover the closure range')
+        fact = self._unpack('<H', self.table('closureFactNumbers'), number * 2, 'closure fact number')[0]
+        self._index(fact, self.table_count('closureFacts'), 'closure fact record')
+        kind, length, captures = self._unpack('<HBB', self.table('closureFacts'), fact * 4, 'closure facts')
+        accessor, callable_ = kind >> 9 & 3, kind >> 12 & 3
+        if accessor == 3 or callable_ == 3:
+            raise BunFormatError('AOT closure kind has an invalid accessor or callable kind')
+        references, capture_count = captures & 15, captures >> 4
+        if length == 255 or captures == 255:
+            if self._large_closure_counts is None:
+                large, previous = {}, -1
+                data = self.table('functionsWithLargeCounts')
+                for at in range(0, len(data), 7):
+                    function = int.from_bytes(data[at:at + 3], 'little')
+                    if not previous < function < self.closure_end or function < self.closure_first:
+                        raise BunFormatError('AOT large closure counts have invalid function references')
+                    previous = function
+                    refs, captured, full_length = self._unpack('<BBH', data, at + 3, 'large closure counts')
+                    large[function] = refs, captured, full_length
+                self._large_closure_counts = large
+            full = self._large_closure_counts.get(self.closure_first + number)
+            if full is None:
+                raise BunFormatError('AOT closure facts omit their large counts')
+            if captures == 255:
+                references, capture_count = full[:2]
+            if length == 255:
+                length = full[2]
+        result = dict(number=number, function_id=self.closure_first + number, fact_number=fact,
+                      kind_bits=kind, length=length, captures=capture_count, capture_references=references,
+                      callable_kind=('plain', 'arrow', 'method')[callable_],
+                      accessor_kind=('method', 'getter', 'setter')[accessor])
+        for bit, name in ((0, 'closures_get_only_listed_names'), (1, 'prototype_property_stays_as_made'),
+                          (2, 'is_of_runtime_function'), (3, 'is_slim'), (4, 'is_async'),
+                          (5, 'is_generator'), (6, 'takes_new_target'), (7, 'is_common_js_module'),
+                          (8, 'is_in_runtime_module'), (11, 'is_constructor'),
+                          (14, 'is_derived_constructor'), (15, 'has_inferred_name')):
+            result[name] = bool(kind & (1 << bit))
+        return result
+
     def record_layout(self, shape):
         """Return an object layout. Environment shapes use a different record format."""
         self._index(shape, self.shape_count + 1, 'layout shape')
@@ -557,6 +647,46 @@ class _CompiledProgramRecords:
         return dict(shape=shape, index=index, kind=self.LAYOUT_KINDS[kind], size=size,
             flags=flags, offset=offset, fields=tuple(fields), orders=orders,
             order_offset=order_offset, references_offset=references)
+
+    def key_order(self, shape, order_number):
+        """Return a retained KeyOrderData entry sequence, or None if omitted.
+
+        Entries may position extra properties as well as fields. The object's
+        order word selects how many entries are active; consumers must apply
+        that count and distinguish field indices from extra-key markers.
+        """
+        layout = self.record_layout(shape)
+        if layout is None:
+            return None
+        self._index(order_number, layout['orders'], 'key-order number')
+        directory = 68 + 103 * 8
+        start = layout['order_offset']
+        if start < directory or start % 4:
+            raise BunFormatError('AOT key-order directory has an invalid offset')
+        self._slice(self._program, start, layout['orders'] * 4, 'key-order directory')
+        offset = self._u32(self._program, start + order_number * 4, 'key-order offset')
+        if not offset:
+            return None
+        if offset < directory or offset % 2:
+            raise BunFormatError('AOT key-order record has an invalid offset')
+        count = self._unpack('<H', self._program, offset, 'key-order length')[0]
+        entries = self._unpack(f'<{count}H', self._program, offset + 2, 'key-order entries')
+        if 65535 in entries:
+            raise BunFormatError('AOT key-order entry exceeds its encoded range')
+        return entries
+
+    def identifier_kind(self, number):
+        """Return the retained PropertyKeyKind for an image identifier."""
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT identifier-kind ABI identity')
+        data = self.section('Identifiers')
+        self._index(number, len(data), 'identifier kind')
+        kinds = ('text', 'engine_private_name', 'private_name', 'well_known_symbol',
+                 'created_symbol', 'module_private_name', 'registered_symbol')
+        kind = data[number] & 7
+        if kind >= len(kinds):
+            raise BunFormatError('AOT identifier has an invalid property-key kind')
+        return kinds[kind]
 
     def field_for_name(self, shape, name_number):
         """Join a compiled field-table lookup to its retained object field.

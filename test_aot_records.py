@@ -5,13 +5,13 @@ import unittest
 import bun_handler as h
 
 
-def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), slot_handlers=(), compiler_identity=bytes(16)):
+def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), identifiers=(), slot_handlers=(), compiler_identity=bytes(16), closure_count=2):
     sections = {name: b'' for name in h._CompiledProgramRecords.SECTION_NAMES}
     program = bytearray(1600)
     struct.pack_into('<II', program, 0, 0x44505943, 0)
     struct.pack_into('<I', program, 20, len(sites))
     struct.pack_into('<IIIIIII', program, 28, 2, 2, 6, 0, 0, 0, 2)
-    struct.pack_into('<III', program, 56, 10, 12, 10)
+    struct.pack_into('<III', program, 56, 10, 10 + closure_count, 10)
     locations = {}
 
     def table(name, offset, data):
@@ -31,7 +31,7 @@ def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), 
     table('layouts', 1008, struct.pack('<III', 0, 928, 976))
     table('allocationRows', 1020, b'\x01\0\0\0\0\0')
     table('allocationForms', 1026, struct.pack('<I3sBH', 32768, b'\0\0\0', 0, 4))
-    table('functionRecordNumbers', 1040, bytes(12))
+    table('functionRecordNumbers', 1040 if closure_count == 2 else 1450, bytes(10 + closure_count))
     table('sourceFunctions', 1052, struct.pack('<IIII', 0, 0x80000002, 1, 4))
     table('data', 1072, struct.pack('<QQ', 6, 7))
     sections['ProgramTables'] = program
@@ -45,10 +45,11 @@ def image_fixture(*, compact=True, wide_starts=False, text='setting', sites=(), 
         sections['FunctionStarts'] = struct.pack('<HHII', 8, 16, 0xffffffff, 0)
     sections['SideTables'] = b'\0'
     sections['ClosureWords'] = b''.join(struct.pack('<Q',
-        (1 << 62) | (14 << 58) | (n << 32) | offset) for n, offset in enumerate((8, 16)))
+        (1 << 62) | (14 << 58) | (n << 32) | (8 + 8 * (n % 2))) for n in range(closure_count))
     raw = text.encode('utf-16-le')
     sections['Text'] = raw
     sections['NamesOfSites'] = struct.pack(f'<{len(sites)}H', *sites)
+    sections['Identifiers'] = bytes(identifiers)
     sections['SlotHandlers'] = struct.pack(f'<{len(slot_handlers)}I', *slot_handlers)
     sections['StringHeaders'] = bytes(48)
     out = bytearray(576)
@@ -229,10 +230,46 @@ class AotRecordTests(unittest.TestCase):
         for name, offset in (('SetLiteralPrototype', 0xa0), ('ObjectCreate', 0xec8),
                              ('ThrowStackOverflowError', 0x790), ('PollBeforeEntering', 0x818),
                              ('GetByValAndCache', 0xad8), ('GetByValGeneric', 0xbb0),
-                             ('LookupExceptionHandler', 0x1388)):
+                             ('LookupExceptionHandler', 0x1388), ('SingletonClosure', 0x888),
+                             ('PrepareBoundFunctionAllocation', 0xf38)):
             self.assertEqual(r.runtime_operation_offset(name), offset)
         with self.assertRaises(NotImplementedError):
             r.runtime_operation_offset('UndecodedOperation')
+
+    def test_retained_key_order_extents_and_extra_key_markers(self):
+        data = change(self.data, self.where['program'] + 928 + 20, '<I', 2)
+        data = change(data, self.where['program'] + 928 + 28, '<I', 1200)
+        data = change(data, self.where['program'] + 1200, '<II', 1210, 0)
+        data = change(data, self.where['program'] + 1210, '<4H', 3, 0, 1, 65534)
+        records = self.records(data)
+        self.assertEqual(records.key_order(1, 0), (0, 1, 65534))
+        self.assertIsNone(records.key_order(1, 1))
+        self.assertIsNone(records.key_order(0, 0))
+        for number in (-1, True, 2):
+            with self.subTest(number=number), self.assertRaises(h.BunFormatError):
+                records.key_order(1, number)
+        for at, fmt, value in ((928 + 28, '<I', 0), (928 + 28, '<I', 1201),
+                               (928 + 28, '<I', 1600), (1200, '<I', 128),
+                               (1200, '<I', 1211), (1210, '<H', 65535), (1212, '<H', 65535)):
+            with self.subTest(at=at, value=value), self.assertRaises(h.BunFormatError):
+                self.records(change(data, self.where['program'] + at, fmt, value)).key_order(1, 0)
+
+    def test_identifier_kinds_are_separate_from_text_name_classes(self):
+        data, _ = image_fixture(identifiers=range(256), compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        records = self.records(data)
+        kinds = ('text', 'engine_private_name', 'private_name', 'well_known_symbol',
+                 'created_symbol', 'module_private_name', 'registered_symbol')
+        for byte in range(256):
+            if byte & 7 == 7:
+                with self.assertRaises(h.BunFormatError):
+                    records.identifier_kind(byte)
+            else:
+                self.assertEqual(records.identifier_kind(byte), kinds[byte & 7])
+        for number in (-1, True, 256):
+            with self.subTest(number=number), self.assertRaises(h.BunFormatError):
+                records.identifier_kind(number)
+        with self.assertRaises(NotImplementedError):
+            self.records().identifier_kind(0)
 
     def test_recorded_options_and_admitted_code_flags(self):
         data, _ = image_fixture(compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
