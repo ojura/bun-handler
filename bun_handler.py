@@ -287,7 +287,8 @@ class _CompiledProgramRecords:
         # AOTRuntimeTable.h places this operation after 623 schema operations
         # and two reserved engine operations. It has no RuntimeOperation enum.
         'LookupExceptionHandler': 625,
-        'StringOfAnyValue': 440, 'ObjectDefineProperty': 470, 'ObjectCreate': 473,
+        'NumberOfAnyValue': 439, 'StringOfAnyValue': 440,
+        'ObjectDefineProperty': 470, 'ObjectCreate': 473,
         'PrepareBoundFunctionAllocation': 487, 'PrepareProxyAllocation': 488,
         'StringFindCharacter8': 528, 'StringFind8': 536,
         'StringImplsAreEqual': 542, 'StringsAreEqual': 561, 'StringTrim': 562,

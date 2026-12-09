@@ -337,7 +337,8 @@ pristine flag and butterfly length fields. `instance_layout()` also identifies t
 256-entry single-character string cache separately from closure cells. These
 physical fields leave current object/storage identity to the caller.
 `runtime_operation_offset()` exposes the decoded runtime operation byte offsets
-used by allocation, conversion and property-definition helpers. Selected Array
+used by allocation, conversion and property-definition helpers, including the
+separate NumberOfAnyValue and StringOfAnyValue conversions. Selected Array
 allocation/growth, Set insertion and String splitting slots use the same ordered
 [base declarations](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/ir/schema/runtime-operations.def),
 [property declarations](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/ir/schema/runtime-property-operations.def)
