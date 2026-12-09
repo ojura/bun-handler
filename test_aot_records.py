@@ -312,7 +312,8 @@ class AotRecordTests(unittest.TestCase):
                              ('LookupExceptionHandler', 0x1388), ('SingletonClosure', 0x888),
                              ('PrepareBoundFunctionAllocation', 0xf38), ('GetById', 0x9c0),
                              ('GetByIdAndCache', 0xa08), ('FillSiteAnswers', 0xa20),
-                             ('StringOfAnyValue', 0xdc0)):
+                             ('StringOfAnyValue', 0xdc0), ('StringImplsAreEqual', 0x10f0),
+                             ('StringsAreEqual', 0x1188)):
             self.assertEqual(r.runtime_operation_offset(name), offset)
             with self.assertRaises(NotImplementedError):
                 self.records().runtime_operation_offset(name)
@@ -433,6 +434,63 @@ class AotRecordTests(unittest.TestCase):
             data, _ = image_fixture(slot_handlers=slots, compiler_identity=identity)
             with self.subTest(index=index), self.assertRaises(h.BunFormatError):
                 self.records(data).slot_handler('ReadByVal', 'Field')
+
+    def test_answer_handlers_use_site_forms_and_field_name_bias(self):
+        slots = [0xffffffff] * (22 * 28)
+        slots[14 * 28] = 0
+        slots[14 * 28 + 3] = 16
+        slots[16 * 28 + 3] = 24
+        slots[18 * 28] = 32
+        slots[20 * 28 + 2] = 48
+        data, _ = image_fixture(slot_handlers=slots, compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        r = self.records(data)
+        self.assertEqual(r.answer_handler('Read', 'OwnValueInStorage'), 0)
+        self.assertEqual(r.answer_handler('Read', 'OwnFieldInCell'), 16)
+        self.assertEqual(r.answer_handler('ReadOfFurtherAnswer', 'OwnFieldInCell'), 24)
+        self.assertEqual(r.answer_handler('ReadUnderNameOfField', 'OwnFieldInCell'), 32)
+        self.assertEqual(r.answer_handler('ReadOfFurtherAnswerUnderNameOfField', 'ValueInStorageOfHolder'), 48)
+        self.assertIsNone(r.answer_handler('Read', 'OwnGetterInCell'))
+        self.assertEqual(r.answer_handler_instance_offset('Read'), 0xeb8)
+        self.assertEqual(r.answer_handler_instance_offset('ReadOfFurtherAnswer'), 0x1078)
+        for number, table in enumerate(r._ANSWER_HANDLER_TABLES):
+            base = 0x278 + (14 + number) * 28 * 8
+            self.assertEqual(r.answer_handler_instance_offset(table), base)
+            for index, form in enumerate(r._ANSWER_HANDLER_FORMS):
+                biased = index ^ (3 if number >= 4 else 0)
+                self.assertEqual(r.answer_handler_instance_offset(table, form), base + biased * 8)
+
+    def test_answer_handler_names_identity_and_all_table_extents_are_checked(self):
+        slots = [0xffffffff] * (22 * 28)
+        data, _ = image_fixture(slot_handlers=slots, compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+        r = self.records(data)
+        for table, form in (('ReadByVal', 'Field'), ('Read', 'Field'), ('Read', None), ('Read', 3)):
+            with self.subTest(table=table, form=form), self.assertRaises(NotImplementedError):
+                r.answer_handler(table, form)
+        with self.assertRaises(NotImplementedError):
+            self.records().answer_handler('Read', 'OwnFieldInCell')
+        with self.assertRaises(NotImplementedError):
+            self.records().answer_handler_instance_offset('Read')
+        for length in (0, 22 * 28 - 1, 22 * 28 + 1):
+            data, _ = image_fixture(slot_handlers=[0xffffffff] * length,
+                                   compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+            with self.subTest(length=length), self.assertRaises(h.BunFormatError):
+                self.records(data).answer_handler('Read', 'OwnFieldInCell')
+        for index in (0, 14 * 28 + 3, 21 * 28 + 15):
+            slots = [0xffffffff] * (22 * 28); slots[index] = 64
+            data, _ = image_fixture(slot_handlers=slots, compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+            with self.subTest(index=index), self.assertRaises(h.BunFormatError):
+                self.records(data).answer_handler('Read', 'OwnFieldInCell')
+
+    def test_answer_handler_unused_positions_must_be_absent(self):
+        for table, bit in ((14, 16), (21, 27)):
+            slots = [0xffffffff] * (22 * 28); slots[table * 28 + bit] = 16
+            data, _ = image_fixture(slot_handlers=slots, compiler_identity=h._CompiledProgramRecords._X64_SCHEMA_IDENTITY)
+            r = self.records(data)
+            with self.subTest(table=table, bit=bit):
+                with self.assertRaisesRegex(h.BunFormatError, 'padding'):
+                    r.answer_handler('Read', 'OwnFieldInCell')
+                with self.assertRaisesRegex(h.BunFormatError, 'padding'):
+                    r.slot_handler('ReadByVal', 'Field')
 
     def test_closure_request_flags_and_capture_limits(self):
         with self.assertRaises(NotImplementedError):

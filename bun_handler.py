@@ -285,7 +285,8 @@ class _CompiledProgramRecords:
         # and two reserved engine operations. It has no RuntimeOperation enum.
         'LookupExceptionHandler': 625,
         'StringOfAnyValue': 440, 'ObjectDefineProperty': 470, 'ObjectCreate': 473,
-        'PrepareBoundFunctionAllocation': 487, 'PrepareProxyAllocation': 488, 'StringTrim': 562,
+        'PrepareBoundFunctionAllocation': 487, 'PrepareProxyAllocation': 488,
+        'StringImplsAreEqual': 542, 'StringsAreEqual': 561, 'StringTrim': 562,
         'StringToLowerCase': 567, 'StringToUpperCase': 568,
     }
     _STUB_FAMILIES = {
@@ -428,6 +429,18 @@ class _CompiledProgramRecords:
         'StringLength', 'ClosureLength', 'ClosureName', 'Constant', 'Uncacheable',
     )
 
+    _ANSWER_HANDLER_TABLES = (
+        'Read', 'ReadOfTruth', 'ReadOfFurtherAnswer', 'ReadOfTruthOfFurtherAnswer',
+        'ReadUnderNameOfField', 'ReadOfTruthUnderNameOfField',
+        'ReadOfFurtherAnswerUnderNameOfField', 'ReadOfTruthOfFurtherAnswerUnderNameOfField',
+    )
+    _ANSWER_HANDLER_FORMS = (
+        'OwnValueInStorage', 'ValueInStorageOfHolder', 'ValueInWordOfCage', 'OwnFieldInCell',
+        'ExtraValueInCell', 'GetterInStorageOfHolder', 'OwnValueInCell', 'ExtraValueInStorage',
+        'GetterInWordOfCage', 'OwnGetterInStorage', 'OwnGetterInCell', 'LengthOfTypedArray',
+        'OwnNarrowReferenceInCell', 'OwnInt32InCell', 'OwnFieldInExtension', 'Nothing',
+    )
+
     def _slot_handler_index(self, table, kind=None):
         if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
             raise NotImplementedError('unsupported AOT slot-handler ABI identity')
@@ -439,21 +452,53 @@ class _CompiledProgramRecords:
         """Return the checked instance pointer-table offset, or one named entry."""
         return 0x278 + self._slot_handler_index(table, kind) * 8
 
-    def slot_handler(self, table, kind):
-        """Return the retained code offset, or None for an absent slot stub.
-
-        AOTImageBuilder serializes fourteen slot tables followed by eight answer
-        tables, each with the 28 Slot::Kind values through Uncacheable. Removal
-        kinds have no entries here. The absent sentinel is UINT32_MAX, not zero.
-        """
-        index = self._slot_handler_index(table, kind)
+    def _handler_offset(self, index):
         section = self.section('SlotHandlers')
         if len(section) != (14 + 8) * 28 * 4:
             raise BunFormatError('AOT slot-handler section has an invalid table extent')
         offsets = tuple(value for value, in struct.iter_unpack('<I', section))
         if any(value != 0xffffffff and value >= len(self.code) for value in offsets):
             raise BunFormatError('AOT slot-handler code offset is outside machine code')
+        if any(value != 0xffffffff for table in range(14, 22)
+               for value in offsets[table * 28 + 16:(table + 1) * 28]):
+            raise BunFormatError('AOT answer-handler padding contains a non-absent stub')
         return None if offsets[index] == 0xffffffff else offsets[index]
+
+    def slot_handler(self, table, kind):
+        """Return the retained code offset, or None for an absent slot stub.
+
+        AOTImageBuilder serializes fourteen slot tables followed by eight answer
+        tables, all with 28 entries. Slot tables use Slot::Kind through
+        Uncacheable; answer tables use sixteen SiteAnswers forms and twelve
+        absent padding entries. The absent sentinel is UINT32_MAX, not zero.
+        """
+        return self._handler_offset(self._slot_handler_index(table, kind))
+
+    def _answer_handler_index(self, table, form=None):
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT answer-handler ABI identity')
+        if table not in self._ANSWER_HANDLER_TABLES or form is not None and form not in self._ANSWER_HANDLER_FORMS:
+            raise NotImplementedError('unsupported AOT answer-handler table or form')
+        table_index = self._ANSWER_HANDLER_TABLES.index(table)
+        # SiteAnswers::bitsOf encodes the form relative to the most common
+        # one: OwnValueInStorage for Read, OwnFieldInCell for ReadUnderNameOfField.
+        # Further-answer tables change the target stub's count, not this index.
+        bits = self._ANSWER_HANDLER_FORMS.index(form) ^ (3 if table_index >= 4 else 0) if form is not None else 0
+        return (14 + table_index) * 28 + bits
+
+    def answer_handler_instance_offset(self, table, form=None):
+        """Return an answer-table pointer offset or its named form's entry."""
+        return 0x278 + self._answer_handler_index(table, form) * 8
+
+    def answer_handler(self, table, form):
+        """Return a retained site-answer handler by semantic form, or None.
+
+        Form names belong to SiteAnswers, independently of Slot::Kind. The
+        same form may use a different physical index in a field-name table.
+        """
+        if form is None:
+            raise NotImplementedError('unsupported AOT answer-handler form')
+        return self._handler_offset(self._answer_handler_index(table, form))
 
     def builtin_cell(self, number):
         """Decode an index in ProgramTables.builtinCells, not a builtin ID."""

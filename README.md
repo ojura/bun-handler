@@ -344,6 +344,21 @@ unsupported family semantics are `None`. The key bit fields and exception/call
 families come from [`AOTStubKey.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/stubs/AOTStubKey.h)
 and the ordered includes in `AOTStubFamilies.def`.
 
+`slot_handler(table, kind)` and `answer_handler(table, form)` read the retained
+handler code offsets; their corresponding `*_instance_offset()` methods give
+the checked runtime pointer-table locations. Slot kinds and site-answer forms
+are separate namespaces. Answer forms follow `SiteAnswers::bitsOf`: field-name
+tables bias the form index, while further-answer tables keep that index and may
+select a different target stub. All tables have 28 stored positions; the last
+twelve positions in each answer table must contain the absent sentinel. The
+accessors check the complete section extent and every non-absent code offset.
+The format is defined by
+[`AOTRuntimeRecords.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/runtime/AOTRuntimeRecords.h),
+[`AOTStubsPropertyKeys.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/stubs/AOTStubsPropertyKeys.h)
+and `AOTImageBuilder.cpp::encodeSlotHandlers`. Runtime-operation names also
+include `StringImplsAreEqual` and `StringsAreEqual`; these identify table slots,
+with the actual callee and its register preservation left to the consumer.
+
 `can_handle()` returns false for compiled-program graphs because it tests
 source patchability. `source_modules()`, `read_source()`, every JavaScript
 extraction API, repacking, compaction and tweakcc recovery refuse these graphs
