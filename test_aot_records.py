@@ -330,7 +330,7 @@ class AotRecordTests(unittest.TestCase):
                              ('GetGeneric', 0xba8),
                              ('GetGlobalBinding', 0xaa0), ('GetGlobalObjectBinding', 0xaa8),
                              ('MulNumberAndValueAsNumber', 0x5d8), ('NumberOfAnyValue', 0xdb8),
-                             ('StringOfAnyValue', 0xdc0), ('StringImplsAreEqual', 0x10f0),
+                             ('StringOfAnyValue', 0xdc0), ('StringImplsAreEqual', 0x10f0), ('HashStringImpl', 0x1120),
                              ('StringsAreEqual', 0x1188), ('RegExpTest', 0x1200),
                              ('RegExpTestBoxed', 0x1218), ('NewRegExpLiteral', 0x1250),
                              ('SharedRegExpLiteral', 0x1258), ('CopyOfSharedRegExpLiteral', 0x1260),

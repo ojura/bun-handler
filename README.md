@@ -509,3 +509,8 @@ The same checked runtime operation map exposes `GetGeneric` (373), at pointer-ta
 offset `0xba8`. The index follows 312 general operations and property-operation
 index 61 in the pinned `aot/ir/schema/runtime-property-operations.def`. It is
 subject to the same checked compiler-schema identity.
+
+`HashStringImpl` is runtime operation 548, at pointer-table offset `0x1120`,
+under the same checked compiler-schema identity. The ordered builtin runtime
+declarations place it between the string equality and parsing leaves; its
+current native target, result and preservation are consumer conditions.

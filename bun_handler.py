@@ -403,7 +403,7 @@ class _CompiledProgramRecords:
         'ObjectDefineProperty': 470, 'ObjectCreate': 473,
         'PrepareBoundFunctionAllocation': 487, 'PrepareProxyAllocation': 488,
         'StringFindCharacter8': 528, 'StringFind8': 536,
-        'StringImplsAreEqual': 542, 'StringsAreEqual': 561, 'StringTrim': 562,
+        'StringImplsAreEqual': 542, 'HashStringImpl': 548, 'StringsAreEqual': 561, 'StringTrim': 562,
         'StringToLowerCase': 567, 'StringToUpperCase': 568,
         'RegExpTest': 576, 'RegExpTestBoxed': 579,
         'NewRegExpLiteral': 586, 'SharedRegExpLiteral': 587, 'CopyOfSharedRegExpLiteral': 588,
