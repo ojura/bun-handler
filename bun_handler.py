@@ -157,7 +157,8 @@ class _CompiledProgramRecords:
         'types': (0, 4), 'layouts': (2, 4), 'allocationRows': (5, 6),
         'allocationForms': (6, 10), 'returnedCaptures': (22, 8),
         'keyedLookups': (23, 8), 'functionRecordNumbers': (29, 1),
-        'sourceFunctions': (32, 4), 'data': (57, 8),
+        'sourceFunctions': (32, 4), 'data': (57, 8), 'builtinCells': (59, 4),
+        'constantAndUnlockedBuiltinMembers': (61, 4),
     }
     LAYOUT_KINDS = ('record', 'instance', 'container', 'environment', 'closure',
                     'coroutine_frame', 'builtin_result', 'module_namespace')
@@ -267,6 +268,7 @@ class _CompiledProgramRecords:
     _RUNTIME_OPERATIONS = {
         'AllocateSlow': 41, 'CopyDataProperties': 48, 'CopyObject': 49,
         'NewClosureSlow': 53, 'ToString': 146, 'ToBoolean': 147,
+        'GetPropertyEnumerator': 194, 'EnumeratorNext': 195, 'BuiltinCell': 265,
         'ObjectDefineProperty': 470, 'StringTrim': 562,
         'StringToLowerCase': 567, 'StringToUpperCase': 568,
     }
@@ -298,6 +300,47 @@ class _CompiledProgramRecords:
                     caller_frame=key >> 39 & 7,
                     operand_register=(key >> 33 & 63) - 1 if key >> 33 & 63 else None,
                     immediate=key & 0xffffffff if key >> 32 & 1 else None)
+
+    def builtin_cell(self, number):
+        """Decode an index in ProgramTables.builtinCells, not a builtin ID."""
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT builtin-cell ABI identity')
+        self._index(number, self.table_count('builtinCells'), 'builtin cell')
+        encoded = self._u32(self.table('builtinCells'), number * 4, 'builtin cell')
+        kind, builtin = encoded >> 24, encoded & 0xffffff
+        if kind > 3 or builtin >= 65533:
+            raise BunFormatError('AOT builtin-cell key has an invalid kind or ID')
+        return dict(number=number, encoded=encoded,
+                    kind=('object', 'getter', 'setter', 'value')[kind], builtin=builtin)
+
+    def builtin_member_policy(self):
+        """Return the four retained policy groups, preserving their own ordering.
+
+        Constants are sorted by (holder, member), and opened names are pairs;
+        neither group is an ordinary sorted list of encoded words.
+        """
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT builtin-member ABI identity')
+        words = tuple(x[0] for x in struct.iter_unpack('<I',
+            self.table('constantAndUnlockedBuiltinMembers')))
+        groups = [[], [], [], []]
+        previous = -1
+        for word in words:
+            kind = word >> 30
+            if kind < previous:
+                raise BunFormatError('AOT builtin-member policy groups are out of order')
+            previous = kind
+            groups[kind].append(word & 0x3fffffff)
+        for group in groups[:3]:
+            if any(number >= 65533 for number in group) or len(set(group)) != len(group):
+                raise BunFormatError('AOT builtin-member policy has invalid or duplicate IDs')
+        if groups[2] != sorted(groups[2]) or len(groups[3]) % 2:
+            raise BunFormatError('AOT builtin-member policy has unordered unlocks or incomplete names')
+        opened = tuple(zip(groups[3][::2], groups[3][1::2]))
+        if any(holder >= 65533 for holder, _ in opened) or len(set(opened)) != len(opened):
+            raise BunFormatError('AOT opened-name policy has invalid or duplicate holders/names')
+        return dict(constants=tuple(groups[0]), asked_by_byte=tuple(groups[1]),
+                    unlocked=tuple(groups[2]), opened_names=opened)
 
     def closure_request(self, request):
         """Decode a checked ClosureRequest passed to NewClosureSlow."""
@@ -339,6 +382,7 @@ class _CompiledProgramRecords:
         site_base = method_base + up(methods, 16384)
         indices = up(site_base + sites * 16, 16384)
         return dict(statics=-(1024 * 1024 + up(max(statics, 1), 65536)), string_cells=384 * 1024,
+                    builtin_cells_pointer=-24,
                     global_bindings=global_base, method_table=method_base,
                     site_caches=site_base, site_answer_indices=indices,
                     number_of_sites=sites, end=up(indices + sites * 2, 16384))
@@ -1149,6 +1193,7 @@ def _verify_reference_container(current, reference):
         raise BunFormatError("reference PE native bytes differ")
     if c.certificate_size and current.data != reference.data:
         raise BunFormatError("modified PE lineage must not retain a stale certificate")
+
 
 
 class BunImage:

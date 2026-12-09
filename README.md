@@ -322,6 +322,17 @@ count. It follows
 under the same ABI guard. Reserved bits, out-of-range closure numbers and
 unsupported capture counts are rejected.
 
+`builtin_cell(number)` preserves the distinction between an image cell index
+and a linked-runtime builtin ID, returning the retained key's object/getter/
+setter/value kind and numeric ID. `builtin_member_policy()` returns the image's
+constant members, members read by watch byte, explicitly unlocked members, and
+pairs of opened holder/name IDs. Constants preserve their order by holder and
+member; opened names preserve their pair structure. These layouts follow
+[`AOTProgramTables.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/object/AOTProgramTables.h)
+and [`AOTBuiltinTableRealm.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/builtins/AOTBuiltinTableRealm.h)
+under the same compiler-identity guard. Names and semantics of a numeric builtin
+ID require a separately established linked-runtime table relation.
+
 ## Repairing other tools' output
 
 - `extract` and `modules` read a binary rebuilt by tweakcc's full serializer
