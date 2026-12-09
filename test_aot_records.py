@@ -327,6 +327,7 @@ class AotRecordTests(unittest.TestCase):
                              ('SingletonClosure', 0x888),
                              ('PrepareBoundFunctionAllocation', 0xf38), ('GetById', 0x9c0),
                              ('GetByIdAndCache', 0xa08), ('FillSiteAnswers', 0xa20),
+                             ('GetGeneric', 0xba8),
                              ('GetGlobalBinding', 0xaa0), ('GetGlobalObjectBinding', 0xaa8),
                              ('MulNumberAndValueAsNumber', 0x5d8), ('NumberOfAnyValue', 0xdb8),
                              ('StringOfAnyValue', 0xdc0), ('StringImplsAreEqual', 0x10f0),

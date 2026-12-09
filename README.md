@@ -504,3 +504,8 @@ The checked runtime operation map includes `NewArray` (58) and
 `NewArrayOfHoles` (61), whose pointer-table offsets are `0x1d0` and `0x1e8`.
 Their identities follow the ordered runtime declarations under the supported
 compiler ABI; normal-return Array and allocator semantics belong to consumers.
+
+The same checked runtime operation map exposes `GetGeneric` (373), at pointer-table
+offset `0xba8`. The index follows 312 general operations and property-operation
+index 61 in the pinned `aot/ir/schema/runtime-property-operations.def`. It is
+subject to the same compiled-schema and x64 narrow-reference checks.
