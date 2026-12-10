@@ -297,6 +297,19 @@ and `AOTCallSiteTable.cpp::Image::prologueCheckAt`. This lookup requires the
 checked compiler ABI. `BytesAllocatedAtPrologueCheck` names the adjacent native
 runtime entry used by nonreturning prologue exits; its current arguments and
 frame behavior belong to the machine-code consumer.
+`fault_site(code_offset)` returns the exact retained `LoopPoll` or `NullCheck`
+kind, caller-frame bit and three throw words, or `None` for an absent site.
+It bounds the header, checkpoint directory and all eight prefix alphabets, then
+checks the selected block's packed distances, throw-word references and padding
+through its next checkpoint or the section end. Each block has its own repeated
+word dictionary. This is a checked compiler-ABI lookup; opcode, instruction
+length and runtime continuation are joined by the consumer. Its format follows
+[`AOTFaultTable.cpp`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/image/AOTFaultTable.cpp)
+and `ir/schema/image-tables.def::FaultStep`.
+The instance view also exposes the x64 loop-poll page displacement, seven-byte
+instruction length, four-byte word width, and framed/frameless/error offsets
+from `AOTInstanceLayout.h` and `AOTCodeSites.h`. `PollSlow` names runtime operation
+258 (byte offset `0x810`) beside the existing before-entry/prologue operations.
 The explicit-address `BunImage.builtin_table_at(address)` view also exposes the
 retained `locked_objects` and `locked_members` ID lists and each row's decoded
 `flag_names`. Whole-object locking and member locking are separate facts; the

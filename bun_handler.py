@@ -245,6 +245,122 @@ class _AotSideTableReader:
         return count
 
 
+class _AotFaultStream(_AotSideTableReader):
+    """FaultSites uses the same checked prefix alphabet with eight byte kinds."""
+
+    def __init__(self, owner, begin, end):
+        self.records, self.data = owner.records, owner.data
+        self.places, self.widths = owner.places, owner.widths
+        self.tables = owner.tables
+        self.position, self.end = begin * 8, end * 8
+
+
+class _AotFaultTable:
+    """Bounded FaultSites checkpoints, prefix bytes and packed fault records."""
+
+    def __init__(self, records):
+        self.records, self.data = records, records.section('FaultSites')
+        data = self.data
+        self.functions_end = records._u32(records.image, 336, 'end of function code')
+        if self.functions_end > len(records.code):
+            raise BunFormatError('AOT fault-site function extent exceeds machine code')
+        count, first_count, self.default_word, code_size = records._unpack(
+            '<4I', data, 0, 'fault-site header')
+        if not 0 < count < self.functions_end or first_count > count or len(data) % 4:
+            raise BunFormatError('AOT fault-site counts or section alignment are invalid')
+        blocks = (count + 63) // 64
+        first_base = 16 + blocks * 8
+        code_base = first_base + first_count * 4
+        self.steps_base = code_base + code_size
+        records._slice(data, code_base, code_size, 'fault-site prefix codes')
+        if code_size < 36 or self.steps_base >= len(data):
+            raise BunFormatError('AOT fault-site prefix or step extent is invalid')
+        self.checkpoints = tuple(records._unpack('<II', data, 16 + i * 8,
+                                                'fault-site checkpoint') for i in range(blocks))
+        if (self.checkpoints[0] != (0, 0)
+                or any(not 0 <= previous < self.functions_end or position >= len(data) - self.steps_base
+                       for previous, position in self.checkpoints)
+                or any(a[0] >= b[0] or a[1] >= b[1]
+                       for a, b in zip(self.checkpoints, self.checkpoints[1:]))):
+            raise BunFormatError('AOT fault-site checkpoints are invalid or unordered')
+        words = records._unpack('<9I', data, code_base, 'fault-site prefix directory')
+        self.places = tuple(code_base + (word >> 6) for word in words)
+        self.widths = tuple(64 - (word & 63) for word in words[:-1])
+        if (self.places[0] != code_base + 36 or self.places[-1] != self.steps_base
+                or words[-1] & 63 != 63 or any(a >= b for a, b in zip(self.places, self.places[1:]))
+                or any(not 1 <= width <= 7 for width in self.widths)):
+            raise BunFormatError('AOT fault-site prefix directory is invalid')
+        self.first_words = records._unpack('<' + str(first_count) + 'I', data, first_base,
+                                           'fault-site first words')
+        if len(set(self.first_words)) != len(self.first_words):
+            raise BunFormatError('AOT fault-site first words repeat an entry')
+        self.count, self.tables, self.decoded = count, {}, {}
+        reader = _AotFaultStream(self, self.steps_base, len(data))
+        for kind in range(8):
+            reader._table(kind)
+
+    def _block(self, index):
+        if index in self.decoded:
+            return self.decoded[index]
+        previous, position = self.checkpoints[index]
+        begin = self.steps_base + position
+        end = (self.steps_base + self.checkpoints[index + 1][1]
+               if index + 1 < len(self.checkpoints) else len(self.data))
+        reader = _AotFaultStream(self, begin, end)
+        result, repeated = [], []
+        for _ in range(min(64, self.count - index * 64)):
+            step = reader.varint(0, 1)
+            distance = step >> 2
+            if step >= 1 << 34 or not distance or previous + distance >= self.functions_end:
+                raise BunFormatError('AOT fault-site distance is invalid or exceeds function code')
+            previous += distance
+            words = (0, 0, 0)
+            if not step & 2:
+                number = reader.varint(2, 3)
+                if number >> 1 >= len(self.first_words):
+                    raise BunFormatError('AOT fault-site first-word index is out of range')
+                later = (self.default_word, 0)
+                if number & 1:
+                    code = reader.next(4)
+                    note = False
+                    if code == 0:
+                        pass
+                    elif code < 62:
+                        if code > len(repeated):
+                            raise BunFormatError('AOT fault-site repeats a word not in its block')
+                        later = (repeated[code - 1], 0)
+                    elif code == 63:
+                        later = (reader.varint(7, 7), reader.varint(7, 7))
+                    else:
+                        word = (reader.varint(7, 7) if code == 62 else
+                                (code - 64) << 16 | reader.next(5) | reader.next(6) << 8)
+                        later, note = (word, 0), True
+                    if any(word >= 1 << 32 for word in later):
+                        raise BunFormatError('AOT fault-site throw word exceeds uint32')
+                    if note and len(repeated) < 61:
+                        repeated.append(later[0])
+                words = (self.first_words[number >> 1], *later)
+            result.append(dict(code_offset=previous, kind='LoopPoll' if step & 2 else 'NullCheck',
+                               has_frame=not bool(step & 1), throw_site=words))
+        used_end = (reader.position + 7) // 8
+        remaining = -reader.position % 8
+        if remaining and self.data[used_end - 1] & ((1 << remaining) - 1) != (1 << remaining) - 1:
+            raise BunFormatError('AOT fault-site block has noncanonical prefix padding')
+        if index + 1 < len(self.checkpoints):
+            if used_end != end or previous != self.checkpoints[index + 1][0]:
+                raise BunFormatError('AOT fault-site block disagrees with its next checkpoint')
+        elif (end != ((used_end + 3) & -4) or any(self.data[used_end:end])):
+            raise BunFormatError('AOT fault-site section has invalid trailing padding')
+        self.decoded[index] = tuple(result)
+        return self.decoded[index]
+
+    def at(self, offset):
+        index = bisect.bisect_left(self.checkpoints, (offset, -1)) - 1
+        if index < 0:
+            return None
+        return next((dict(row) for row in self._block(index) if row['code_offset'] == offset), None)
+
+
 class _CompiledProgramRecords:
     """Checked, read-only records from the x86-64 JSC AOT image.
 
@@ -392,7 +508,7 @@ class _CompiledProgramRecords:
         'ReserveArrayCapacity': 73, 'GrowFilledArray': 74,
         'Flatten': 101, 'ToString': 146, 'ToBoolean': 147,
         'MulNumberAndValueAsNumber': 187, 'GetPropertyEnumerator': 194, 'EnumeratorNext': 195, 'BuiltinCell': 265, 'SingletonClosure': 273,
-        'ThrowStackOverflowError': 242, 'PollBeforeEntering': 259, 'PollAtPrologue': 260,
+        'ThrowStackOverflowError': 242, 'PollSlow': 258, 'PollBeforeEntering': 259, 'PollAtPrologue': 260,
         'GetById': 312, 'GetByIdAndCache': 321, 'FillSiteAnswers': 324,
         'GetGeneric': 373,
         'GetGlobalBinding': 340, 'GetGlobalObjectBinding': 341,
@@ -776,6 +892,8 @@ class _CompiledProgramRecords:
                     string_cells=384 * 1024,
                     builtin_cells_pointer=-24, slim_closure_headers=(0x40, 0x48), closure_cells=0x50,
                     single_character_strings=0x58, number_of_single_character_strings=256,
+                    loop_poll_page=-0x100000, loop_poll_size=7, loop_poll_word_size=4,
+                    loop_poll_frameless_offset=4, loop_poll_owed_error_offset=8,
                     program_tables=0x1a78, program_identifiers=0x1a80,
                     size_of_program_identifiers=0x1a88, identifier_header_size=24,
                     closure_fact_numbers=0x1ae0, closure_facts=0x1b08,
@@ -1423,6 +1541,25 @@ class _CompiledProgramRecords:
                 call_code_offset=function['start'] + call,
                 resume_code_offset=function['start'] + resume))
         return tuple(checks)
+
+    def fault_site(self, offset):
+        """Return the retained LoopPoll/NullCheck record at an exact code offset.
+
+        The image owns the checkpoint stream and its prefix alphabets. The
+        selected block is checked through its next checkpoint or final padding.
+        Instruction length, opcode and runtime continuation remain consumer facts.
+        """
+        if self.compiler_identity != self._X64_SCHEMA_IDENTITY:
+            raise NotImplementedError('unsupported AOT fault-site ABI identity')
+        self._index(offset, len(self.code), 'fault-site code offset')
+        end = self._u32(self.image, 336, 'end of function code')
+        if end > len(self.code):
+            raise BunFormatError('AOT fault-site function extent exceeds machine code')
+        if offset >= end or not self.section('FaultSites'):
+            return None
+        if not hasattr(self, '_fault_table'):
+            self._fault_table = _AotFaultTable(self)
+        return self._fault_table.at(offset)
 
     def function_at_code_offset(self, offset):
         self._index(offset, len(self.code), 'code offset')
