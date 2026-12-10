@@ -536,3 +536,18 @@ subject to the same checked compiler-schema identity.
 under the same checked compiler-schema identity. The ordered builtin runtime
 declarations place it between the string equality and parsing leaves; its
 current native target, result and preservation are consumer conditions.
+
+
+`compiled_program_records.array_profile_layout()` decodes the checked compiler
+schema's contiguous 8-byte ArrayAllocationProfile span and its adjacent
+last-array words inside Statics. `offset` and `last_arrays_offset` are relative
+to Statics; the corresponding `instance_offset` fields are signed instance
+addresses. The retained distance equals the first, unmerged cleared-on-GC
+range's size; all cleared ranges must be aligned, ordered and fully bounded.
+Zero distance returns `None`. The view identifies typed storage, while current
+profile values and runtime allocator behavior remain with semantic consumers.
+The format relation is emitted by pinned `aot/image/AOTStaticsLayout.cpp`
+(`placeArrayProfiles`, before the other cleared ranges) and
+`aot/image/AOTStaticsTables.cpp` (`encodeStaticsTables`); record definitions are
+in `aot/runtime/AOTOperationData.h` and `AOTArrayAllocationProfile.h` at WebKit
+revision `21a350edab3cbc4a789d6515e14213a408af6868`.

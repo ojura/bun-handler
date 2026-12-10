@@ -388,6 +388,7 @@ class _CompiledProgramRecords:
         'keyedLookups': (23, 8), 'functionRecordNumbers': (29, 1),
         'sourceFunctions': (32, 4), 'closureFactNumbers': (34, 2), 'closureFacts': (35, 4),
         'functionsWithLargeCounts': (36, 7), 'closureCells': (37, 4),
+        'staticsLayout': (45, 4), 'staticsClearedEachCollection': (49, 8),
         'data': (57, 8), 'builtinCells': (59, 4),
         'constantAndUnlockedBuiltinMembers': (61, 4), 'globalBindings': (64, 4),
         'modules': (66, 40),
@@ -902,6 +903,44 @@ class _CompiledProgramRecords:
                     global_binding_size=24, method_table=method_base,
                     site_caches=site_base, site_answer_indices=indices,
                     number_of_sites=sites, end=up(indices + sites * 2, 16384))
+
+    def array_profile_layout(self):
+        """Decode the typed ArrayAllocationProfile/last-array statics spans.
+
+        The checked StaticsLayoutBuilder emits all 8-byte profiles together,
+        followed immediately by their equal-sized last-array span. That span
+        is the first unmerged staticsClearedEachCollection range; the retained
+        distance is also its size. Other cleared ranges follow it. Zero
+        distance represents an image with no array allocation profiles.
+        """
+        layout = self.instance_layout()
+        data = self.table('staticsLayout')
+        if len(data) != 4:
+            raise BunFormatError('AOT statics layout requires exactly one record')
+        distance = self._u32(data, 0, 'array-profile distance')
+        cleared = self.table('staticsClearedEachCollection')
+        ranges = tuple(self._unpack('<II', cleared, at, 'cleared statics range')
+                       for at in range(0, len(cleared), 8))
+        previous = 0
+        for offset, size in ranges:
+            if (offset % 8 or size % 8 or not size or offset < previous
+                    or offset > layout['size_of_statics']
+                    or size > layout['size_of_statics'] - offset):
+                raise BunFormatError('AOT cleared statics ranges are invalid or overlapping')
+            previous = offset + size
+        if not distance:
+            return None
+        if distance % 8 or not ranges:
+            raise BunFormatError('AOT array-profile distance has no aligned last-array span')
+        last, size = ranges[0]
+        if size != distance or last < distance:
+            raise BunFormatError('AOT array-profile and last-array spans disagree')
+        first = last - distance
+        return dict(offset=first, instance_offset=layout['statics'] + first,
+                    count=distance // 8, entry_size=8, size=distance,
+                    last_arrays_offset=last,
+                    last_arrays_instance_offset=layout['statics'] + last,
+                    distance_to_last_array=distance)
 
     def site_number_from_instance_offset(self, offset):
         """Convert an index-of-site-answers byte displacement to its site number."""
