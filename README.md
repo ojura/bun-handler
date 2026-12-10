@@ -367,8 +367,10 @@ The current binding value and cache state remain instance observations.
 `inspector` and `replaced_builtins` admission flags read by `Instance::options()`.
 `native_array_layout()` exposes the checked cell header, dense boxed indexing modes,
 pristine flag and butterfly length fields. `instance_layout()` also identifies the
-256-entry single-character string cache separately from closure cells. These
-physical fields leave current object/storage identity to the caller.
+256-entry single-character string cache separately from closure cells, plus the
+`number_tag` and `not_undefined_or_null_mask` word offsets in
+[InstanceHeader and InstancePrefix](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/runtime/AOTInstance.h).
+These checked-ABI offsets let callers read the current words explicitly.
 `runtime_operation_offset()` exposes the decoded runtime operation byte offsets
 used by allocation, conversion and property-definition helpers, including the
 separate NumberOfAnyValue and StringOfAnyValue conversions. Selected Array

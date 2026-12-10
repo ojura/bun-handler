@@ -892,6 +892,7 @@ class _CompiledProgramRecords:
                     string_cells=384 * 1024,
                     builtin_cells_pointer=-24, slim_closure_headers=(0x40, 0x48), closure_cells=0x50,
                     single_character_strings=0x58, number_of_single_character_strings=256,
+                    number_tag=0x60, not_undefined_or_null_mask=-0x28,
                     loop_poll_page=-0x100000, loop_poll_size=7, loop_poll_word_size=4,
                     loop_poll_frameless_offset=4, loop_poll_owed_error_offset=8,
                     program_tables=0x1a78, program_identifiers=0x1a80,

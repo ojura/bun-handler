@@ -275,6 +275,8 @@ class AotRecordTests(unittest.TestCase):
         self.assertEqual(layout['site_caches'], 442368)
         self.assertEqual(layout['site_answer_indices'], 458752)
         self.assertEqual(layout['statics'], -1114112)
+        self.assertEqual(layout['number_tag'], 0x60)
+        self.assertEqual(layout['not_undefined_or_null_mask'], -0x28)
         self.assertEqual(r.site_number_from_instance_offset(458756), 2)
         for value in (True, 458751, 458753, 458758):
             with self.subTest(value=value), self.assertRaises(h.BunFormatError):
