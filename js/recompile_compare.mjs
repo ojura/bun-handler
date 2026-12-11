@@ -481,7 +481,10 @@ export class RecompileComparison {
     ts.forEachChild(b, n => { bc.push(n); });
     if (ts.isSourceFile(a) || ts.isBlock(a) || ts.isCaseBlock(a)) {
       if (ts.isCaseBlock(a)) return this.list(a.clauses,b.clauses,{});
-      const na = directiveCount(a.statements), nb = directiveCount(b.statements);
+      if(ts.isBlock(a) && this.blockFunctionLists(a,b)) return;
+      const prologue=ts.isSourceFile(a) || (isFunctionLike(a.parent) &&
+        !ts.isClassStaticBlockDeclaration(a.parent) && a.parent.body===a);
+      const na = prologue?directiveCount(a.statements):0, nb = prologue?directiveCount(b.statements):0;
       if (na !== nb) this.fail('directive prologue changed',a,b);
       for (let i=0;i<na;i++) this.compare(a.statements[i],b.statements[i],{directive:true});
       return this.list(a.statements.slice(na),b.statements.slice(nb),{statementList:true,
@@ -606,6 +609,30 @@ export class RecompileComparison {
       this.compare(left.condition,right.left);this.compare(left.whenFalse,right.right);return true;
     }
     return false;
+  }
+  blockFunctionLists(a,b) {
+    if((isFunctionLike(a.parent) && a.parent.body===a) || !b.statements.length) return false;
+    const functions=a.statements.filter(n=>ts.isFunctionDeclaration(n) &&
+      n.name && !n.asteriskToken && !n.modifiers?.length);
+    if(!functions.length || b.statements.length<functions.length ||
+       !ts.isVariableStatement(b.statements[0])) return false;
+    const point=this.checkpoint();
+    try {
+      for(let i=0;i<functions.length;i++) {
+        if(!this.blockFunction(functions[i],b.statements[i],
+            {statementList:true,index:0,offset:0,block:a,afterBlock:b})) {
+          this.restore(point);return false;
+        }
+      }
+      const held=new Set(functions);
+      this.list(a.statements.filter(n=>!held.has(n)),b.statements.slice(functions.length),
+        {statementList:true,block:a,afterBlock:b,offset:functions.length});
+      return true;
+    } catch(error) {
+      this.restore(point);
+      if(!(error instanceof RecompileDifference)) throw error;
+      return false;
+    }
   }
   blockFunction(a,b,context) {
     if(!ts.isFunctionDeclaration(a) || !ts.isVariableStatement(b) || !context.statementList ||

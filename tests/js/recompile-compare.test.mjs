@@ -224,3 +224,27 @@ test('empty dead-if statement retains its live else arm',()=>{
   ['if(false)go();after();','if(false)after();'],
  ]) assert.throws(()=>compareModule(a,b),RecompileDifference);
 });
+
+test('strict block function moves to the block entry before evaluated statements',()=>{
+ const r=compareModule('export function f(x){if(x){go(g);function g(){return 1}return g}}',
+  'export function f(x){if(x){let g=function(){return 1};go(g);return g}}');
+ assert.equal(r.rules['block-function'],1);
+});
+test('several block functions initialize at entry in declaration order',()=>{
+ const r=compareModule('export function f(){if(true){go(g,h);function g(){return h()}function h(){return 1}return g}}',
+  'export function f(){if(true){let g=function(){return h()};let h=function(){return 1};go(g,h);return g}}');
+ assert.equal(r.rules['block-function'],2);
+});
+for(const [name,a,b]of [
+ ['late initialization','export function f(){if(true){go(g);function g(){}return g}}',
+  'export function f(){if(true){go(g);let g=function(){};return g}}'],
+ ['reordered live statements','export function f(){if(true){one(g);function g(){}two();return g}}',
+  'export function f(){if(true){let g=function(){};two();one(g);return g}}'],
+ ['changed lifted body','export function f(){if(true){go(g);function g(){return 1}return g}}',
+  'export function f(){if(true){let g=function(){return 2};go(g);return g}}'],
+ ['async lifted function','export function f(){if(true){go(g);async function g(){}return g}}',
+  'export function f(){if(true){let g=async function(){};go(g);return g}}'],
+]) test('block entry refuses '+name,()=>assert.throws(()=>compareModule(a,b),RecompileDifference));
+test('a string in an ordinary block is an unused expression, not a directive',()=>{
+ assert.ok(compareModule('if(condition){"use strict";go()}','if(condition){go()}'));
+});

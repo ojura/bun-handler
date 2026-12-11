@@ -248,3 +248,10 @@ A destructuring merge may cover a contiguous group within a longer var list.
 The other declarators and all property keys keep their order. The current
 printer emits this form when several reads of one previously declared local
 occur between unrelated initializers.
+
+
+A strict block function can occur later in the original statement list: its
+binding is already initialized at block entry. The checker pairs these
+declarations with the output's leading let/function initializers, then compares
+the remaining evaluated statements in order. Async/generator declarations and
+initialization after an evaluated statement remain outside this rule.
