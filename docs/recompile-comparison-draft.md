@@ -1,7 +1,10 @@
 # Recompile comparison draft
 
 Status: the original R1 requirements are implemented by the ordered comparison
-in `js/recompile_compare.mjs`; integration into the compiler is in progress.
+in `js/recompile_compare.mjs` and enforced by `recompile_graph.py` before
+returning an executable. `recompile_compare.py` runs the actual printed-text
+comparison inside the supplied executable's Bun and validates the returned
+module identities and counts.
 `compareModule` compares parsed syntax and bindings; `compareGraph` first checks
 incoming static and literal synchronous-require edges before permitting default
 export lowering. It reports nested binding/function-name changes and computed

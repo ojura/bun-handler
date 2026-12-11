@@ -4,6 +4,7 @@
 executables built by `bun build --compile`. Graphs that contain an ahead-of-time
 compiled program support read-only module and asset inspection. The reader,
 writer and compiler orchestration use the Python standard library.
+Source comparison uses the bundled JavaScript parser in the supplied runtime.
 The repository also includes synthetic tests and runtime validation scripts.
 
 ```sh
@@ -166,114 +167,69 @@ arguments are checked against the input. This includes `--zero-fill-buffers`
 in current releases. The normal source repacker continues to invalidate caches
 only for edited modules; compilation is an explicit operation.
 
-### Additional generated modules
+### Source comparison and generated modules
 
-Exact-name validation rejects every extra module and reports its bunfs name.
-Bun can generate additional chunks for runtime helpers. In tests on 2.1.314,
-2.1.316, 2.1.319 and 2.1.322, an edited application module used the CommonJS
-wrapper `__commonJS` while the generated text-resource module used `__require`.
-The helpers were placed together in an additional chunk, which was refused.
-The participating modules can need different helpers.
+After building, `recompile` compares every original JavaScript module's actual
+printed text with the materialized input that Bun received, including edited
+modules. The shared TypeScript parser and binding model run inside the supplied
+executable's Bun. A separate Node or Bun installation is not required for this
+check. An unsupported difference raises `EmbeddedCompileError` with the module,
+original and printed source positions; the CLI leaves the requested output
+uncreated.
 
-A single edited module can cause this refusal when a graph has text resources.
-Observed examples include `require("fs");`, `require.main === module;`,
-`console.log(typeof module);` and a read of `module.exports;`. Two modules that
-combine free `exports` references with named ESM exports can also cause an extra
-chunk without resources. Which modules use helpers in the final output does not
-always determine whether Bun emits another chunk. In tests with
-`ignoreDCEAnnotations: true` and without the `require` self-definition, Bun
-emitted a chunk used only by the generated resource module. The
-`process.env.NODE_ENV` and `process.browser` self-definitions remained enabled.
+The comparison retains syntax-tree grouping, statement order, binding identity,
+every module request in order, and export names. It allows the bounded printing
+and transformation rules described in
+[the comparison specification](docs/recompile-comparison-draft.md):
 
-With a text resource, the current settings refuse `require.main === module;`.
-Earlier settings accepted it after rewriting the expression, and the rebuilt
-program exited successfully even though the verbatim source throws
-`ReferenceError`. Without resources, the current settings accept the build and
-preserve that `ReferenceError`. The `require("fs");` resource case was already
-refused under the earlier settings.
+- Literal spellings and parentheses may change while preserving parsed values
+  and grouping. Tagged-template raw text and regular-expression source remain
+  exact.
+- Constant folds and emptied dead branches retain effects, declaration scope
+  and top-level-await syntax. Removed expressions must be effect-free and their
+  local reads certainly initialized. Bare unbound reads and global-accessor
+  lookups therefore remain checked.
+- A plain strict-block function may become a let/function initializer at block
+  entry. The remaining evaluated statements keep their order.
+- Consecutive property reads may merge into destructuring only from the same
+  unchanged module-local binding, with the same property keys and read order.
+  Nullish bases can still produce different TypeError wording.
+- Default-expression export lowering requires no incoming static import or
+  literal synchronous require anywhere in the graph, including cycles and
+  self-require. Function/class definitions are excluded. Computed synchronous
+  requires are counted and reported as unanalyzed.
+- A bijective nested binding rename is allowed and reported, including the
+  number of function-name bindings that change. Shorthand property keys keep
+  their public spelling.
 
-For bare `require;` in a graph with a resource, earlier settings refused the
-build. With the current options, Bun removes the statement and accepts a program
-that exits successfully instead of throwing the verbatim `ReferenceError`.
+Successful `CompileResult.diagnostics` and CLI diagnostics include the module
+count, permitted transformation counts, renamed bindings/function names, and
+computed-require count. Printing also changes function source text and stack
+line/column positions. Use the ordinary source repacker when preserving that
+text is required.
 
-The generic diagnostic does not identify a chunk as helper-only. Module names,
-loader/format fields and helper-like identifiers do not establish its contents.
-For additional JavaScript it explains helper generation as a possible cause;
-non-JavaScript extras keep the generic error. For CommonJS module operations in
-edited ESM, use ESM imports/exports or the module's existing `import.meta.require`
-for loading modules.
+Recompilation keeps its prevention options: `minify: false`,
+`treeShaking: false`, `ignoreDCEAnnotations: true`, and self-definitions for
+`process.env.NODE_ENV`, `process.browser` and `require`. Project `compile`
+remains caller-configured. The source comparison additionally refuses observed
+changes such as top-level lexical declarations becoming var, changed free
+CommonJS names, runtime process-property constants, `import.meta.main`
+substitution, global Reflect/getter destructuring and `node:` alias respelling.
+A newly encountered printer form remains refused until its conditions and
+negative cases are implemented.
 
-Some CommonJS edits are accepted with changed behavior. For otherwise unbound
-names in ESM, `exports.x = 1;` and `module.exports.x = 1;` throw verbatim but are
-rewritten and accepted without an additional helper chunk. Bare `module;` and
-`exports;` statements can disappear, turning a `ReferenceError` into successful
-execution. The current checks validate layout, module names,
-bytecode and resources; the planned comparison of JavaScript bodies is not
-implemented. Helper-chunk refusal therefore does not detect all CommonJS changes.
+Exact module-name validation runs first. Bun can generate extra helper chunks
+for CommonJS operations, including `require`, `module.exports` or `exports`
+in edited ESM. Extra modules are refused and named in the diagnostic. The message
+describes helper generation as a possible cause; module names and loader fields
+do not classify a chunk's contents. For CommonJS loading in edited ESM, use ESM
+imports or the module's existing `import.meta.require`.
 
-### Source transformations
-
-`recompile` runs every module, edited or not, through Bun's bundler with these
-fixed options:
-
-```json
-{
-  "minify": false,
-  "treeShaking": false,
-  "ignoreDCEAnnotations": true,
-  "define": {
-    "process.env.NODE_ENV": "process.env.NODE_ENV",
-    "process.browser": "process.browser",
-    "require": "require"
-  }
-}
-```
-
-These options retain unused top-level declarations and built-in import specifiers,
-and prevent splitting top-level `var` lists into separate statements.
-Calls marked `@__PURE__` are kept, including unused annotated declarations and
-standalone calls. The self-defines prevent the tested build-time substitutions
-for `NODE_ENV`, `process.browser` and retained `require` operations, including
-`typeof require`, `require(...)` and `require.resolve`.
-Accepted fixtures without resources preserve the `ReferenceError` from unbound
-`require` calls; resource graphs can instead refuse the extra helper chunk.
-Project `compile` remains caller-configured.
-
-Bun still folds constant conditions, removes unused expression statements and
-operands, and applies other rewrites. Reprinting changes
-`Function.prototype.toString()` results, error-message source snippets and stack
-line/column positions. Position-based tools or vendor source maps may therefore
-point at the wrong source after a rebuild. Other observed transformations include:
-
-- On these Linux x64 runtimes, `process.platform` and `process.arch` become
-  `"linux"` and `"x64"`, and `typeof process.versions.bun` becomes `"string"`.
-  These substitutions are observable if code redefines those properties at runtime.
-- Because every module is an entrypoint, Bun can replace `import.meta.main` with
-  `true` even in modules that the application imports as dependencies.
-- Free `exports` and `module` are still rewritten. Keeping `require` as a runtime
-  reference prevents Bun from replacing `require.main === module` with a constant,
-  but the free `module` operand can still be renamed. Free `__dirname`/`__filename`
-  can become paths into a temporary build directory that is removed afterward.
-- Top-level `let`/`const` declarations can become `var`, and unused reads before
-  lexical initialization can disappear. This changes when a `ReferenceError`
-  occurs. An assignment to a top-level `const` can make Bun refuse compilation,
-  even when the source program would throw only if that assignment were executed.
-- Adjacent property reads in a declaration list can become destructuring. For
-  example, `var a = Reflect.p, b = Reflect.q` can become
-  `var {p: a, q: b} = Reflect`. A getter that replaces the global `Reflect` between
-  the reads changes which object supplies `q` in the original, but not in the
-  destructuring. A nullish base also produces different TypeError text.
-- Edited built-in imports can lose their `node:` prefix: for example,
-  `from "node:path"` can be printed as `from "path"`.
-- Anonymous default exports can receive a generated name instead of `"default"`.
-- Escaping non-ASCII template or regular-expression text can change tagged
-  templates' raw values or a regular expression's `.source`.
-
-An edited module containing these constructs undergoes the same transformations
-as an unedited module. The ordinary source repacker does not use the bundler:
-`repack_with_js` retains unedited source/caches and lets the runtime compile edited
-source. Use that interface when exact source preservation is required instead
-of newly generated persistent bytecode.
+The one declared resource entrypoint is checked through its generated identity,
+the resource loader/value validation and the shared-banner check. It is
+generated from those resources rather than compared as an original source
+module. All original modules receive the source comparison regardless of whether
+the build also generated a resource helper.
 
 Bun normally drops ordinary banner comments. `recompile` derives a canonical
 shared leading-comment prefix from the stored original graph, independently of

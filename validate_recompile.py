@@ -249,6 +249,8 @@ def _check_recompile_options(runtime):
         assert old_stderr == new_stderr == ''
         old, new = json.loads(old_stdout), json.loads(new_stdout)
         assert old['name'] == 'collision' and new['name'] != old['name'], (old, new)
+        assert any(re.search(r'[1-9][0-9]* function names changed', message)
+                   for message in rebuilt.diagnostics), rebuilt.diagnostics
         assert {k: v for k, v in old.items() if k != 'name'} == \
                {k: v for k, v in new.items() if k != 'name'}, (old, new)
         assert new['environment'] == 'production' and new['browser'] is True
@@ -432,11 +434,20 @@ def check_recompile_preventions(runtime):
         executable.unlink()
         del project, project_image
 
-        old, new, printed = build_pair('builtin-respelling',
+        def refuse_source(label, source):
+            changed = h.repack_module_sources(original.executable,
+                [(entry['index'], entry['name_bytes'], source.encode())], expected_sha256=None)
+            try:
+                recompile_with_embedded_runtime(original.executable, h.extract_js(changed))
+            except EmbeddedCompileError as error:
+                assert 'source comparison refused' in str(error), (label, str(error))
+                assert entry['name_str'] in str(error), (label, str(error))
+                print(json.dumps({'case': label, 'refused': True, 'error': str(error)}), flush=True)
+            else:
+                raise AssertionError(('unsupported source transformation was accepted', label))
+
+        refuse_source('builtin-specifier-respelling',
             'import {sep} from "node:path"; console.log(JSON.stringify({sep}));')
-        assert old == new, (old, new)
-        assert re.search(r'from\s*"path"', printed) and 'node:path' not in printed, printed
-        print(json.dumps({'case': 'builtin-specifier-respelling', 'before': 'node:path', 'after': 'path'}), flush=True)
 
         old, new, printed = build_pair('local-destructuring',
             'var base={first:1,second:2};var left=base.first,right=base.second;'
@@ -445,12 +456,16 @@ def check_recompile_preventions(runtime):
         assert re.search(r'var\s*\{\s*first\s*:\s*left\s*,\s*second\s*:\s*right\s*\}\s*=\s*base', printed), printed
         print(json.dumps({'case': 'local-destructuring-merge', 'values': new, 'merge_observed': True}), flush=True)
 
-        old, new, printed = build_pair('global-destructuring',
+        refuse_source('global-destructuring-change',
             'globalThis.Reflect={get p(){globalThis.Reflect={q:"new-q"};return "p"},q:"old-q"};'
             'var first=Reflect.p,second=Reflect.q;console.log(JSON.stringify({first,second}));')
-        assert old == {'first': 'p', 'second': 'new-q'} and new == {'first': 'p', 'second': 'old-q'}, (old, new)
-        print(json.dumps({'case': 'global-destructuring-change', 'original': old, 'rebuilt': new,
-                          'effect': 'the destructuring reads the original global object'}), flush=True)
+        for name in ('require', 'module', 'exports'):
+            refuse_source('bare-' + name, name + ';console.log("after");')
+        refuse_source('global-typeof-accessor',
+            'Object.defineProperty(globalThis,"ACCESSOR",{get(){console.log("getter");return 1}});'
+            'typeof ACCESSOR;console.log("after");')
+        refuse_source('free-exports-write', 'exports.value=1;console.log("after");')
+        refuse_source('free-module-write', 'module.exports.value=1;console.log("after");')
 
         changed = h.repack_module_sources(original.executable, [
             (entry['index'], entry['name_bytes'], b'exports.entryValue=1; export const result=()=>typeof exports;'),

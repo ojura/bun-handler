@@ -21,8 +21,8 @@ JavaScript modules.
 The parser is the existing pfg TypeScript dependency. Reusing its binding model
 keeps its JavaScript scope corrections, duplicate-declaration checks and
 refusals in one implementation. Direct tree access avoids serializing complete
-modules through the pfg protocol. The source-rebuild comparison will use that
-interface and its separately specified transformation conditions.
+modules through the pfg protocol. The source-rebuild comparison uses that interface and its separately specified
+transformation conditions.
 
 ## Protocol adapter
 
