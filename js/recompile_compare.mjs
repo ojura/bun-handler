@@ -1,4 +1,4 @@
-// Compare a source module with Bun's printed result using the shared parser and bindings.
+// Compare a strict ESM source module with Bun's printed result using the shared parser and bindings.
 import {
   ts, Facts, isFunctionLike, isPropertyName, isDeclarationName, declarationsIn,
   declarationListKind, scopeOf, cooked, kindName, fieldOf, parse,
@@ -43,7 +43,12 @@ function walk(node, visit) {
 function hasTopAwait(node) {
   let found = false;
   const visit = n => {
-    if (found || isFunctionLike(n)) return;
+    if (found) return;
+    if (isFunctionLike(n)) {
+      if(n.name && ts.isComputedPropertyName(n.name)) visit(n.name.expression);
+      for(const modifier of n.modifiers??[]) if(ts.isDecorator(modifier)) visit(modifier.expression);
+      return;
+    }
     if (ts.isAwaitExpression(n) || (ts.isForOfStatement(n) && n.awaitModifier)) found = true;
     ts.forEachChild(n, visit);
   };
@@ -251,7 +256,7 @@ class Side {
     const node = plain(given);
     if (!node) return true;
     if (this.pureCache.has(node)) return this.pureCache.get(node);
-    const result = this.pureInner(node);
+    const result = !hasTopAwait(node) && this.pureInner(node);
     this.pureCache.set(node, result);
     return result;
   }
@@ -304,6 +309,9 @@ export class RecompileComparison {
     this.a = new Side(before, 0);
     this.b = new Side(after, 1);
     this.options = options;
+    if(options.sourceType!==undefined && options.sourceType!=='module') {
+      throw new TypeError('source comparison supports strict ESM modules');
+    }
     this.forward = new Map();
     this.reverse = new Map();
     this.log = [];
@@ -438,6 +446,14 @@ export class RecompileComparison {
       this.fail('the syntax tree changed from '+kindName(a)+' to '+kindName(b),a,b);
     }
     if (ts.isIdentifier(a) || ts.isPrivateIdentifier(a)) return this.identifier(a,b);
+    if (ts.isShorthandPropertyAssignment(a) && a.name.text!==b.name.text) {
+      this.fail('a shorthand property key changed',a.name,b.name);
+    }
+    if (ts.isBindingElement(a) && ts.isObjectBindingPattern(a.parent) &&
+        !a.propertyName && !a.dotDotDotToken && ts.isIdentifier(a.name) &&
+        a.name.text!==b.name.text) {
+      this.fail('a shorthand destructuring key changed',a.name,b.name);
+    }
     if (ts.isRegularExpressionLiteral(a)) {
       if (a.text !== b.text) this.fail('regular-expression source changed',a,b);
       return;
@@ -485,7 +501,9 @@ export class RecompileComparison {
         (ts.isIfStatement(a) || ts.isWhileStatement(a) || ts.isDoStatement(a) ||
          ts.isForStatement(a) || ts.isConditionalExpression(a))) ||
         (ts.isPrefixUnaryExpression(a) && a.operator === K.ExclamationToken) ||
-        (context.truth && ts.isBinaryExpression(a) && LOGICAL.has(a.operatorToken.kind));
+        (context.truth && ts.isBinaryExpression(a) &&
+         (a.operatorToken.kind===K.AmpersandAmpersandToken || a.operatorToken.kind===K.BarBarToken ||
+          (a.operatorToken.kind===K.QuestionQuestionToken && af.field==='right')));
       const unused = ts.isExpressionStatement(a);
       this.compare(ac[i],bc[i],{truth,unused});
     }

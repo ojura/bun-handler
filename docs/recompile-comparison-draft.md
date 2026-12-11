@@ -233,3 +233,12 @@ export cycles/self-require, and global reads. The graph resolver can use the
 embedded runtime's actual resolution; the standalone fallback handles absolute
 and relative module names and an unambiguous `.js` suffix. A literal incoming
 require is conservatively retained even when its callee is locally bound.
+
+The direct comparison API has the strict ESM source goal. The compiler enforces
+module format 1 before materialization and after the build; CJS graph rebuilding
+is refused before this comparison. All nested code therefore inherits strict
+mode. Property shorthands keep their public keys separately from binding names.
+Truth-only transformations do not propagate through the left operand of a
+nullish coalescing expression. Every discarded expression retains top-level-await
+syntax, including computed method/accessor keys evaluated in the outer module;
+await inside a nested function body stays inside that function.

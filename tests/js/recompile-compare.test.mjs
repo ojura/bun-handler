@@ -167,3 +167,26 @@ test('module inputs have unique names and text',()=>{
  assert.throws(()=>compareGraph([{name:'/a.js',before:'',after:''},{name:'/a.js',before:'',after:''}]),TypeError);
  assert.throws(()=>compareGraph([{name:'/a.js',before:1,after:''}]),TypeError);
 });
+
+for(const [name,before,after]of [
+ ['shorthand public key','export function f(x){return{x}}','export function f(y){return{y}}'],
+ ['shorthand destructuring key','export function f({x}){return x}','export function f({y}){return y}'],
+ ['nullish-left truth','export function f(x){if((x||false)??go())hit()}',
+  'export function f(x){if(x??go())hit()}'],
+ ['discarded computed-key await','({[false&&await p]:1});export const x=1','export const x=1'],
+ ['discarded unary await','+(false&&await p);export const x=1','export const x=1'],
+ ['discarded method key await','({[false&&await p](){}});export const x=1','export const x=1'],
+ ['unused right method key await','unknown&&({[false&&await p](){}});','unknown;'],
+ ['unused conditional method key await','unknown?({[false&&await p](){}}):effect();','unknown||effect();'],
+]) test('review refusal: '+name,()=>assert.throws(()=>compareModule(before,after),RecompileDifference));
+test('explicit property keys survive nested binding renames',()=>{
+ assert.equal(compareModule('export function f({x:a}){return{x:a}}',
+  'export function f({x:b}){return{x:b}}').renamedBindings,1);
+});
+test('unused async function body does not make its enclosing module async',()=>{
+ assert.ok(compareModule('(async()=>{await p});export const x=1','export const x=1'));
+});
+test('comparison source goal is ESM',()=>{
+ assert.throws(()=>compareModule('','',{sourceType:'script'}),/strict ESM/);
+ assert.throws(()=>compareModule('','',{sourceType:'commonjs'}),/strict ESM/);
+});
