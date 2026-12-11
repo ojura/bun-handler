@@ -1,8 +1,9 @@
 # bun-handler
 
 `bun_handler.py` reads and rewrites the JavaScript inside Claude Code's native
-executables, which `bun build --compile` produces. Its reader, writer and compiler
-orchestration use the Python standard library.
+executables built by `bun build --compile`. Graphs that contain an ahead-of-time
+compiled program support read-only module and asset inspection. The reader,
+writer and compiler orchestration use the Python standard library.
 The repository also includes synthetic tests and runtime validation scripts.
 
 ```sh
@@ -473,6 +474,254 @@ linked-bytecode support adds an executable layout and leaves source decoding
 unchanged. Extraction from 2.1.304, 2.1.305 and 2.1.309 matches the reader before
 this addition.
 
+## Compiled programs: read-only graph flag 0x4000
+
+`HAS_COMPILED_PROGRAM` adds a record after the linked-bytecode record and before
+`compile_exec_argv`. Bun defines the layout in
+[`StandaloneModuleGraph.rs`](https://github.com/oven-sh/bun/blob/85c2214eea170664306544ebe1fc806fabeb804d/src/standalone_graph/StandaloneModuleGraph.rs)
+and [`compiled_program.rs`](https://github.com/oven-sh/bun/blob/85c2214eea170664306544ebe1fc806fabeb804d/src/standalone_graph/compiled_program.rs):
+
+| Field | Encoding |
+|---|---|
+| Header | u32 image offset, u32 image length, u32 entry count, u32 program flags |
+| Entries | one record per entry: u32 file-table index, u32 engine module ID, source-path StringPointer |
+| Source-path order | one u32 entry index per entry |
+| Module paths | one StringPointer per entry |
+| Package names | u32 count, u32 block size, records and path bytes |
+| Path aliases | u32 count, fixed-size records and their strings |
+| Optional fields | flag-selected roots, package names, resolver data and other length-delimited fields |
+
+The reader checks record bounds and extent, strictly increasing file-table
+indices, the source-order permutation, UTF-8 paths and their NUL terminators,
+package references, alias flags, and the known program flags. The image must be
+nonempty, have the `BUNAOT01` signature, meet the serializer's minimum eight-byte
+storage alignment, and fit before the module table. The image and allocated path
+strings participate in the ordinary region-conflict checks, so they must not
+overlap source, assets, caches, other paths or metadata. Resolver lists and
+length-delimited auxiliary data remain opaque; their bounds are checked. Unknown
+graph flags, program flags, package flags and image signatures are refused.
+The graph reader preserves the inner JavaScriptCore AOT image. The optional
+`compiled_program_records` API checks the engine records described below.
+
+```python
+image = bun_handler.BunImage(original)
+program = image.compiled_program_image  # read-only memoryview, or None for source graphs
+entries = image.compiled_program_entries  # file_index, module_id, source_path, module_path
+for module in image.modules:
+    if module["side"] == 1:
+        asset_bytes = image.read_field(module, "contents")
+```
+
+`compiled_program`, `compiled_program_flags`, `compiled_program_record_off`,
+`compiled_program_record_end`, and `compiled_program_source_path_order` expose
+the descriptor and its graph metadata. `modules --strict` lists the file table
+and its stored content lengths. `read_field()` reads raw storage, including an
+empty buffer when a record does not store source; it does not reconstruct source
+from the compiled image.
+
+`compiled_program_records` reads x86-64 JSC image format 5 through the definitions
+in [AOTImageFormat.h](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/image/AOTImageFormat.h)
+and [AOTProgramTables.h](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/object/AOTProgramTables.h).
+It checks section extents and overlap, table bounds, record kinds, string storage,
+allocation references, closure identities, and function-number/code ranges.
+Source graphs return `None`; an unsupported image format raises
+`NotImplementedError`, and a malformed requested record raises `BunFormatError`.
+
+```python
+records = image.compiled_program_records
+allocation = records.allocation(allocation_row)
+layout = records.record_layout(allocation['shape'])
+for field in layout['fields']:
+    print(field['name'], field['offset'], field['representation'])
+closure = records.closure(closure_number)
+function = records.function_at_code_offset(closure['code_offset'])
+code = records.code[function['start']:function['end']]
+```
+
+Allocation rows select allocation forms and object shapes. `record_layout()`
+returns an object's layout index separately from its shape; environment shapes
+use a different record format and are reported as unsupported by this method.
+`field_for_name(shape, name_number)` joins a compiled field-table row and column
+with its referenced field record. It checks row extents, the compact record
+index, and the matching retained name; absent fields or names without a column
+return `None`. The result preserves `table_form`, `table_operand`, `table_entry`,
+`table_index`, and `table_record_flags` separately from the field's representation
+and offset. Consumers interpreting a fast table load must check that the form
+and operand agree with that field's storage. The format is defined by
+[`AOTFieldTable.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/object/AOTFieldTable.h).
+`runtime_type()` reads field type tests, including exact closure-number tests.
+`closure()` accepts a closure number and returns its distinct FunctionID, source
+FunctionID, and code entry. `closure_cell_number()` decodes the retained sparse
+singleton-cell map; zero denotes an uncached closure. `closure_facts()` returns
+retained function-kind flags, declared length and capture counts, following the
+compact and large-count forms in
+[`AOTFunctionData.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/object/AOTFunctionData.h).
+These describe construction metadata; current heap headers and properties are
+separate consumer inputs when a closure can reify or mutate.
+`key_order()` reads a retained field/extra-key order, with the object's active
+prefix count supplied by the consumer. `identifier_kind()` distinguishes public
+text keys from private names and symbols under the checked compiler ABI.
+`functions()` returns every compiled entry and its
+code interval. `stub_addresses()` returns recorded stub keys and code offsets.
+`prologue_checks(function_index)` reads each retained stack-poll call/resume pair
+from that function's bounded SideTables stream. It returns relative offsets and
+compiled-code offsets, preserving the compiled function index separately from
+its FunctionID. The decoder validates the prefix dictionary, variable-length
+integers, shared stream bounds, ordered nonoverlapping calls and resume extents.
+The caller checks the actual CALL and resume instruction boundaries. The format
+and runtime mapping follow
+[`AOTSideTableCodes.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/image/AOTSideTableCodes.h),
+[`AOTPrefixCode.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/image/AOTPrefixCode.h)
+and `AOTCallSiteTable.cpp::Image::prologueCheckAt`. This lookup requires the
+checked compiler ABI. `BytesAllocatedAtPrologueCheck` names the adjacent native
+runtime entry used by nonreturning prologue exits; its current arguments and
+frame behavior belong to the machine-code consumer.
+`fault_site(code_offset)` returns the exact retained `LoopPoll` or `NullCheck`
+kind, caller-frame bit and three throw words, or `None` for an absent site.
+It bounds the header, checkpoint directory and all eight prefix alphabets, then
+checks the selected block's packed distances, throw-word references and padding
+through its next checkpoint or the section end. Each block has its own repeated
+word dictionary. This is a checked compiler-ABI lookup; opcode, instruction
+length and runtime continuation are joined by the consumer. Its format follows
+[`AOTFaultTable.cpp`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/image/AOTFaultTable.cpp)
+and `ir/schema/image-tables.def::FaultStep`.
+The instance view also exposes the x64 loop-poll page displacement, seven-byte
+instruction length, four-byte word width, and framed/frameless/error offsets
+from `AOTInstanceLayout.h` and `AOTCodeSites.h`. `PollSlow` names runtime operation
+258 (byte offset `0x810`) beside the existing before-entry/prologue operations.
+The explicit-address `BunImage.builtin_table_at(address)` view also exposes the
+retained `locked_objects` and `locked_members` ID lists and each row's decoded
+`flag_names`. Whole-object locking and member locking are separate facts; the
+view reports them for a consumer that establishes runtime ownership and applies
+the recorded admission/open-name policy.
+`BunImage.native_class_info_at(address)` decodes a caller-selected native
+ClassInfo, including its parent, public static-property table, type range and
+method pointers. `native_property_table_at(address)` returns the declared ASCII
+keys, attributes, intrinsic bytes, raw union values and bounded hash chains.
+Both APIs check their full read-only ELF extents; `readonly_ranges` identifies
+the bytes a current-runtime consumer must compare with the mapped image. A
+consumer follows the current object's Structure/ClassInfo chain to establish
+ownership and interprets each union only after checking its attributes. These
+formats follow
+[`ClassInfo.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/runtime/ClassInfo.h),
+[`Lookup.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/runtime/Lookup.h)
+and
+[`PropertySlot.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/runtime/PropertySlot.h).
+`native_global_layout()` exposes the checked Structure and lazy-initializer
+fields. `native_intrinsic_number()` names supported creation identities from
+[`Intrinsic.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/runtime/Intrinsic.h).
+The creation intrinsic and a current executable's tag are separate: the
+no-JIT trampoline in
+[`VM.cpp`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/runtime/VM.cpp)
+can replace that tag with NoIntrinsic. These native accessors require the known
+compiler compatibility identity and leave current function/callback joins to
+the consumer.
+The exposed code, sections and table bytes are immutable. These records support
+static analysis; application-level parser semantics remain the consumer's task.
+
+The code region must be nonempty and begin after the ordered image sections,
+at a 16 KiB page boundary. Image size and executable size obey the same page
+alignment; every section, including an empty one, has an ordered, aligned
+offset before the code region. These rules follow
+[`AOTImage.cpp`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/image/AOTImage.cpp).
+Program-table payloads are individually bounded and may alias: the compiler's
+[`AOTTableParts.cpp`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/image/AOTTableParts.cpp)
+shares identical bytes when appending tables. Their offsets cannot point into
+the program-table directory.
+
+`site_name()` reads a materialized property-site name, including the escaped
+32-bit identifier form in `NamesOfSites`. `site_number_from_instance_offset()`
+converts a native index-of-site-answers displacement using the image's recorded
+instance sizes. `instance_layout()` exposes the corresponding region offsets.
+It also exposes the exact global-binding record count and 24-byte record size,
+so a binding selector need not treat page-alignment padding as additional rows.
+`global_binding(number)` joins that row number to the retained identifier,
+materialized label, identifier kind and four lookup/store flags. It checks the
+whole name table and its exact agreement with the instance count. The format
+and flag meanings follow
+[`AOTOperationData.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/runtime/AOTOperationData.h)
+and [`AOTGlobalBindings.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/runtime/AOTGlobalBindings.h).
+The current binding value and cache state remain instance observations.
+`recorded_options()` decodes the retained compilation options, including the
+`inspector` and `replaced_builtins` admission flags read by `Instance::options()`.
+`native_array_layout()` exposes the checked cell header, dense boxed indexing modes,
+pristine flag and butterfly length fields. `instance_layout()` also identifies the
+256-entry single-character string cache separately from closure cells, plus the
+`number_tag` and `not_undefined_or_null_mask` word offsets in
+[InstanceHeader and InstancePrefix](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/runtime/AOTInstance.h).
+These checked-ABI offsets let callers read the current words explicitly.
+`runtime_operation_offset()` exposes the decoded runtime operation byte offsets
+used by allocation, conversion and property-definition helpers, including the
+separate NumberOfAnyValue and StringOfAnyValue conversions. Selected Array
+allocation/growth, Set insertion and String splitting slots use the same ordered
+[base declarations](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/ir/schema/runtime-operations.def),
+[property declarations](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/ir/schema/runtime-property-operations.def)
+and builtin declarations. The literal
+RegExp creation slots follow the ordered [runtime builtin definitions](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/ir/schema/runtime-builtin-operations.def).
+Current callee and result semantics remain with the consumer. Instance ABI and
+runtime-operation lookups require the compiler compatibility identity retained
+in the image; unfamiliar identities remain unsupported while generic record
+reads stay available. The operation definitions follow `AOTSchema.def`'s include
+order and [`AOTRuntimeTable.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/runtime/AOTRuntimeTable.h);
+the instance regions follow [`AOTInstanceLayout.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/runtime/AOTInstanceLayout.h).
+`stub_key()` and `stub_addresses()` also expose the key's family number, form,
+argument count, caller frame, optional register and immediate. Recognized family
+names and their `never_returns` property require that same compiler identity;
+unsupported family semantics are `None`. The key bit fields and exception/call
+families come from [`AOTStubKey.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/stubs/AOTStubKey.h)
+and the ordered includes in `AOTStubFamilies.def`.
+
+`slot_handler(table, kind)` and `answer_handler(table, form)` read the retained
+handler code offsets; their corresponding `*_instance_offset()` methods give
+the checked runtime pointer-table locations. Slot kinds and site-answer forms
+are separate namespaces. Answer forms follow `SiteAnswers::bitsOf`: field-name
+tables bias the form index, while further-answer tables keep that index and may
+select a different target stub. All tables have 28 stored positions; the last
+twelve positions in each answer table must contain the absent sentinel. The
+accessors check the complete section extent and every non-absent code offset.
+The format is defined by
+[`AOTRuntimeRecords.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/runtime/AOTRuntimeRecords.h),
+[`AOTStubsPropertyKeys.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/stubs/AOTStubsPropertyKeys.h)
+and `AOTImageBuilder.cpp::encodeSlotHandlers`. Runtime-operation names also
+include `StringImplsAreEqual` and `StringsAreEqual`; these identify table slots,
+with the actual callee and its register preservation left to the consumer.
+
+`can_handle()` returns false for compiled-program graphs because it tests
+source patchability. `source_modules()`, `read_source()`, every JavaScript
+extraction API, repacking, compaction and tweakcc recovery refuse these graphs
+with `NotImplementedError`, including identity edits and graphs that retain
+source bytes. The tweakcc recovery reader also refuses the compiled-program
+flag when its record has been discarded. It must not turn missing source into
+an empty JavaScript program or discard the AOT program as an ordinary cache.
+`extract` reports the refusal before creating an output file.
+
+The installed Claude Code 2.1.340 has graph flags `0x417f`, 155 file records,
+and a 224-byte compiled-program record with seven entries and program flags 0.
+Its image starts at blob offset 16,376 and is 206,520,320 bytes long. Five
+executable JavaScript file records store empty contents. Two native-addon files
+also have compiled entries; each shares an engine module ID with its JavaScript
+wrapper, so module IDs are not required to be unique. Asset bytes remain readable
+through the file table. Synthetic fixtures cover ELF and PE, both module-record
+sizes and wrapper sizes, malformed records and rejected editing operations.
+
+`closure_request()` decodes the allocation/capture request passed to
+`NewClosureSlow`, including slim/full closure kind, closure number and capture
+count. It follows
+[`AOTConvention.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/stubs/AOTConvention.h)
+under the same ABI guard. Reserved bits, out-of-range closure numbers and
+unsupported capture counts are rejected.
+
+`builtin_cell(number)` preserves the distinction between an image cell index
+and a linked-runtime builtin ID, returning the retained key's object/getter/
+setter/value kind and numeric ID. `builtin_member_policy()` returns the image's
+constant members, members read by watch byte, explicitly unlocked members, and
+pairs of opened holder/name IDs. Constants preserve their order by holder and
+member; opened names preserve their pair structure. These layouts follow
+[`AOTProgramTables.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/object/AOTProgramTables.h)
+and [`AOTBuiltinTableRealm.h`](https://github.com/oven-sh/WebKit/blob/21a350edab3cbc4a789d6515e14213a408af6868/Source/JavaScriptCore/aot/builtins/AOTBuiltinTableRealm.h)
+under the same compiler-identity guard. Names and semantics of a numeric builtin
+ID require a separately established linked-runtime table relation.
+
 ## Repairing other tools' output
 
 - `extract` and `modules` read a binary rebuilt by tweakcc's full serializer
@@ -563,3 +812,33 @@ independent review's probe scripts, unchanged.
 Windows binaries have been run only as 2.1.263 under Wine; the new graph records
 on PE, the other wrapper widths and the 36-byte module records are covered by
 synthetic fixtures only.
+
+The checked runtime operation map includes `NewArray` (58) and
+`NewArrayOfHoles` (61), whose pointer-table offsets are `0x1d0` and `0x1e8`.
+Their identities follow the ordered runtime declarations under the supported
+compiler ABI; normal-return Array and allocator semantics belong to consumers.
+
+The same checked runtime operation map exposes `GetGeneric` (373), at pointer-table
+offset `0xba8`. The index follows 312 general operations and property-operation
+index 61 in the pinned `aot/ir/schema/runtime-property-operations.def`. It is
+subject to the same checked compiler-schema identity.
+
+`HashStringImpl` is runtime operation 548, at pointer-table offset `0x1120`,
+under the same checked compiler-schema identity. The ordered builtin runtime
+declarations place it between the string equality and parsing leaves; its
+current native target, result and preservation are consumer conditions.
+
+
+`compiled_program_records.array_profile_layout()` decodes the checked compiler
+schema's contiguous 8-byte ArrayAllocationProfile span and its adjacent
+last-array words inside Statics. `offset` and `last_arrays_offset` are relative
+to Statics; the corresponding `instance_offset` fields are signed instance
+addresses. The retained distance equals the first, unmerged cleared-on-GC
+range's size; all cleared ranges must be aligned, ordered and fully bounded.
+Zero distance returns `None`. The view identifies typed storage, while current
+profile values and runtime allocator behavior remain with semantic consumers.
+The format relation is emitted by pinned `aot/image/AOTStaticsLayout.cpp`
+(`placeArrayProfiles`, before the other cleared ranges) and
+`aot/image/AOTStaticsTables.cpp` (`encodeStaticsTables`); record definitions are
+in `aot/runtime/AOTOperationData.h` and `AOTArrayAllocationProfile.h` at WebKit
+revision `21a350edab3cbc4a789d6515e14213a408af6868`.
