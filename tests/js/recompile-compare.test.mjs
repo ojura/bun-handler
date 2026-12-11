@@ -213,3 +213,14 @@ test('graph comparison enforces its explicit source goal',()=>{
  for(const sourceType of ['script','commonjs',false]) assert.throws(()=>compareGraph([
   {name:'/a.js',before:'',after:''}],{sourceType}),/strict ESM/);
 });
+
+test('empty dead-if statement retains its live else arm',()=>{
+ assert.ok(compareModule('export async function f(){if(false)never();else await go()}',
+  'export async function f(){if(false);else await go()}'));
+ for(const [a,b]of [
+  ['if(false)var x=go();else other();','if(false);else other();'],
+  ['if(false)await go();else other();','if(false);else other();'],
+  ['if(false)go();else other();','if(false);else wrong();'],
+  ['if(false)go();after();','if(false)after();'],
+ ]) assert.throws(()=>compareModule(a,b),RecompileDifference);
+});

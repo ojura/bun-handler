@@ -587,8 +587,9 @@ export class RecompileComparison {
     const value=this.a.constant(a.expression);
     if(value===ABSENT || !same(value,this.b.constant(b.expression))) return false;
     const dropped=value?a.elseStatement:a.thenStatement, other=value?b.elseStatement:b.thenStatement;
-    if(!dropped || !other || !ts.isBlock(other) || other.statements.length ||
-       hasTopAwait(dropped) || hasHoistedOrSwitch(dropped) || !this.rule('empty-dead-if')) return false;
+    const empty=other && (ts.isEmptyStatement(other) || (ts.isBlock(other) && !other.statements.length));
+    if(!dropped || !empty || hasTopAwait(dropped) || hasHoistedOrSwitch(dropped) ||
+       !this.rule('empty-dead-if')) return false;
     this.compare(a.expression,b.expression,{truth:true});
     this.compare(value?a.thenStatement:a.elseStatement,value?b.thenStatement:b.elseStatement);
     return true;
