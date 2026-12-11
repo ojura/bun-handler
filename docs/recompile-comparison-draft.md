@@ -242,3 +242,9 @@ Truth-only transformations do not propagate through the left operand of a
 nullish coalescing expression. Every discarded expression retains top-level-await
 syntax, including computed method/accessor keys evaluated in the outer module;
 await inside a nested function body stays inside that function.
+
+
+A destructuring merge may cover a contiguous group within a longer var list.
+The other declarators and all property keys keep their order. The current
+printer emits this form when several reads of one previously declared local
+occur between unrelated initializers.

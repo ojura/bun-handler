@@ -475,7 +475,7 @@ export class RecompileComparison {
     }
     if (ts.isIfStatement(a) && this.deadBranch(a,b)) return;
     if (ts.isExpressionStatement(a) && this.unusedConditional(a,b)) return;
-    if (ts.isVariableStatement(a) && this.destructuring(a,b)) return;
+    if (ts.isVariableDeclarationList(a) && this.varDeclarations(a,b)) return;
     const ac=[],bc=[];
     ts.forEachChild(a, n => { ac.push(n); });
     ts.forEachChild(b, n => { bc.push(n); });
@@ -618,20 +618,42 @@ export class RecompileComparison {
     this.identifier(a.name,declaration.name);this.list(a.parameters,fn.parameters,{});
     this.compare(a.body,fn.body);return true;
   }
-  destructuring(a,b) {
-    const left=a.declarationList,right=b.declarationList;
-    if(declarationListKind(left)!=='var' || declarationListKind(right)!=='var' || left.declarations.length<2 ||
-       right.declarations.length!==1 || a.modifiers?.length || b.modifiers?.length) return false;
-    const dest=right.declarations[0],base=plain(dest.initializer);
+  varDeclarations(a,b) {
+    if(declarationListKind(a)!=='var' || declarationListKind(b)!=='var' ||
+       !ts.isVariableStatement(a.parent) || !ts.isVariableStatement(b.parent) ||
+       a.parent.modifiers?.length || b.parent.modifiers?.length ||
+       a.declarations.length===b.declarations.length) return false;
+    let i=0,j=0;
+    while(i<a.declarations.length && j<b.declarations.length) {
+      const point=this.checkpoint();
+      try {this.compare(a.declarations[i],b.declarations[j]);i++;j++;continue;}
+      catch(error) {
+        this.restore(point);
+        if(!(error instanceof RecompileDifference)) throw error;
+        const dest=b.declarations[j];
+        const count=ts.isObjectBindingPattern(dest.name)?dest.name.elements.length:0;
+        if(count<2 || i+count>a.declarations.length ||
+           !this.destructuringGroup(a.declarations.slice(i,i+count),dest)) throw error;
+        i+=count;j++;
+      }
+    }
+    if(i!==a.declarations.length || j!==b.declarations.length) {
+      this.fail('variable declaration sequence changed',a.declarations[i],b.declarations[j]);
+    }
+    return true;
+  }
+  destructuringGroup(left,dest) {
+    const base=plain(dest.initializer);
     if(!ts.isObjectBindingPattern(dest.name) || !base || !ts.isIdentifier(base) ||
-       dest.name.elements.length!==left.declarations.length) return false;
-    const reads=left.declarations.map(d=>plain(d.initializer));
-    if(!left.declarations.every(d=>ts.isIdentifier(d.name)) ||
+       dest.name.elements.length!==left.length) return false;
+    const reads=left.map(d=>plain(d.initializer));
+    if(!left.every(d=>ts.isIdentifier(d.name)) ||
        !reads.every(r=>r && ts.isPropertyAccessExpression(r) && !r.questionDotToken &&
          ts.isIdentifier(plain(r.expression)))) return false;
     const source=plain(reads[0].expression),symbol=this.a.symbol(source);
     if(!symbol || this.a.facts.idOf(symbol)===null || reads.some(r=>this.a.symbol(plain(r.expression))!==symbol)) return false;
     const safe=(side,sym)=>{
+      if(!sym || side.facts.idOf(sym)===null) return false;
       const decls=declarationsIn(sym,side.file);
       if(decls.length!==1 || !ts.isVariableDeclaration(decls[0]) || !ts.isIdentifier(decls[0].name)) return false;
       const e=side.facts.examine(sym);
@@ -645,7 +667,7 @@ export class RecompileComparison {
     }
     if(!this.rule('destructuring-merge')) return false;
     this.identifier(source,base);
-    for(let i=0;i<left.declarations.length;i++) this.identifier(left.declarations[i].name,dest.name.elements[i].name);
+    for(let i=0;i<left.length;i++) this.identifier(left[i].name,dest.name.elements[i].name);
     return true;
   }
   run() {
@@ -682,6 +704,9 @@ function requestTarget(from,spec,names,resolve) {
 // Resolve all incoming static and literal synchronous-require edges before accepting a
 // default-export lowering. Dynamic imports wait for evaluation; computed requires are counted.
 export function compareGraph(records,options={}) {
+  if(options.sourceType!==undefined && options.sourceType!=='module') {
+    throw new TypeError('source comparison supports strict ESM modules');
+  }
   if(!Array.isArray(records) || !records.length) throw new TypeError('comparison needs source modules');
   const names=new Set();
   for(const row of records) {

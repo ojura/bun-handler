@@ -190,3 +190,26 @@ test('comparison source goal is ESM',()=>{
  assert.throws(()=>compareModule('','',{sourceType:'script'}),/strict ESM/);
  assert.throws(()=>compareModule('','',{sourceType:'commonjs'}),/strict ESM/);
 });
+
+test('contiguous property reads merge within a larger var list',()=>{
+ const r=compareModule('var X=g(),a=X.p,b=X.q,z=go();export{a,b,z}',
+  'var X=g(),{p:a,q:b}=X,z=go();export{a,b,z}');
+ assert.equal(r.rules['destructuring-merge'],1);
+});
+for(const [name,before,after]of [
+ ['changed key','var X=g(),a=X.p,b=X.q,z=go();export{a,b,z}',
+  'var X=g(),{p:a,r:b}=X,z=go();export{a,b,z}'],
+ ['reordered surrounding call','var X=g(),a=X.p,b=X.q,z=go();export{a,b,z}',
+  'var X=g(),z=go(),{p:a,q:b}=X;export{a,b,z}'],
+ ['read separated by effect','var X=g(),a=X.p,z=go(),b=X.q;export{a,b,z}',
+  'var X=g(),{p:a,q:b}=X,z=go();export{a,b,z}'],
+ ['base changed to free name','var X=g(),a=X.p,b=X.q,z=go();export{a,b,z}',
+  'var X=g(),{p:a,q:b}=Other,z=go();export{a,b,z}'],
+ ['changed extra declaration','var X=g(),a=X.p,b=X.q,z=go();export{a,b,z}',
+  'var X=g(),{p:a,q:b}=X,z=other();export{a,b,z}'],
+]) test('partial property group refuses '+name,()=>assert.throws(()=>compareModule(before,after),RecompileDifference));
+
+test('graph comparison enforces its explicit source goal',()=>{
+ for(const sourceType of ['script','commonjs',false]) assert.throws(()=>compareGraph([
+  {name:'/a.js',before:'',after:''}],{sourceType}),/strict ESM/);
+});
