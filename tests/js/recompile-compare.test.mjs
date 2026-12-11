@@ -248,3 +248,19 @@ for(const [name,a,b]of [
 test('a string in an ordinary block is an unused expression, not a directive',()=>{
  assert.ok(compareModule('if(condition){"use strict";go()}','if(condition){go()}'));
 });
+
+
+test('discarded await in an async function does not change the module goal',()=>{
+ assert.ok(compareModule('export async function f(v){if(false&&v){await go()}return 1}',
+  'export async function f(v){if(false){}return 1}'));
+ assert.ok(compareModule('export async function f(){return false&&await go()}',
+  'export async function f(){return false}'));
+ assert.throws(()=>compareModule('if(false){await go()}export const x=1',
+  'if(false){}export const x=1'),RecompileDifference);
+});
+test('computed method keys retain evaluated reads and module await',()=>{
+ assert.ok(compareModule('let x=1;({[false&&x](){}});export{x}','let x=1;export{x}'));
+ assert.throws(()=>compareModule('({[x](){}});let x=1;export{x}','let x=1;export{x}'),RecompileDifference);
+ assert.throws(()=>compareModule('({[false&&await p](){}});export const x=1',
+  'export const x=1'),RecompileDifference);
+});

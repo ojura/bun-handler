@@ -31,7 +31,12 @@ function plain(node) {
 }
 
 function outerFunction(node) {
-  for (let p = node.parent; p; p = p.parent) if (isFunctionLike(p)) return p;
+  for (let child=node,p=node.parent;p;child=p,p=p.parent) {
+    if(!isFunctionLike(p)) continue;
+    // A computed method/accessor key and a decorator execute in the enclosing scope.
+    if((p.name===child && ts.isComputedPropertyName(child)) || ts.isDecorator(child)) continue;
+    return p;
+  }
   return node.getSourceFile();
 }
 
@@ -41,6 +46,7 @@ function walk(node, visit) {
 }
 
 function hasTopAwait(node) {
+  if(!ts.isSourceFile(outerFunction(node))) return false;
   let found = false;
   const visit = n => {
     if (found) return;
