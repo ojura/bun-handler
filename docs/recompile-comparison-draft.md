@@ -1,8 +1,9 @@
 # Recompile comparison draft
 
 Status: review-owner requirements recorded on 2026-11-11. The comparison, called
-R1 in the review, is not implemented. Parser selection, a shared front end and
-production integration remain undecided. The development reference in
+R1 in the review, is not implemented. The shared TypeScript parser and binding
+model are maintained in [`js/facts.mjs`](javascript-analysis.md); production
+comparison integration remains in progress. The development reference in
 [`tests/recompile-reference/`](../tests/recompile-reference/README.md) preserves
 research code and cases; its inclusion does not select a production design.
 

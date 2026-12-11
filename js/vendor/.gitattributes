@@ -1,0 +1,3 @@
+# Preserve the upstream licence and notice bytes, including their whitespace.
+typescript/LICENSE.txt -whitespace
+typescript/ThirdPartyNoticeText.txt -whitespace
