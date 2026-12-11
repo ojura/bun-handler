@@ -400,13 +400,12 @@ def check_recompile_preventions(runtime):
             '/* @__PURE__ */effect("statement");',
             'function observe(fn){try{return {value:fn()}}catch(error){return {error:error.name}}}',
             'console.log(JSON.stringify({events:globalThis.preventionEvents,requireType:typeof require,',
-            ' call:observe(()=>typeof require("fs")),resolve:observe(()=>require.resolve("fs")),',
-            ' main:observe(()=>require.main===module)}));',
+            ' call:observe(()=>typeof require("fs")),resolve:observe(()=>require.resolve("fs"))}));',
         ])
         old, new, printed = build_pair('prevented-rewrites', program)
         assert old == new, (old, new)
         assert new['events'] == ['declaration', 'statement'] and new['requireType'] == 'undefined', new
-        assert all(new[key] == {'error': 'ReferenceError'} for key in ('call', 'resolve', 'main')), new
+        assert all(new[key] == {'error': 'ReferenceError'} for key in ('call', 'resolve')), new
         assert re.search(r'\bfunction\s+unusedTopLevel\s*\(', printed), printed
         assert re.search(r'\bvar\s+unusedAlpha\s*=\s*11\s*,\s*unusedBeta\s*=\s*22\s*;', printed), printed
         imports = re.findall(r'import\s*\{([^}]+)\}\s*from\s*"([^"]+)"', printed)
@@ -445,6 +444,9 @@ def check_recompile_preventions(runtime):
                 print(json.dumps({'case': label, 'refused': True, 'error': str(error)}), flush=True)
             else:
                 raise AssertionError(('unsupported source transformation was accepted', label))
+
+        refuse_source('free-commonjs-wrapper',
+            'import {sep} from "path";console.log(require.main===module);')
 
         refuse_source('builtin-specifier-respelling',
             'import {sep} from "node:path"; console.log(JSON.stringify({sep}));')
@@ -674,7 +676,8 @@ def main(binary):
     built = recompile_with_embedded_runtime(data)
     print(json.dumps({'case': 'recompile', 'seconds': time.monotonic() - started,
                       'original_bytes': len(data), 'compiled_bytes': len(built.executable),
-                      'runtime_revision': built.runtime_revision}), flush=True)
+                      'runtime_revision': built.runtime_revision,
+                      'diagnostics': built.diagnostics}), flush=True)
     with tempfile.TemporaryDirectory(prefix='bun-recompile-validation-') as directory:
         root = Path(directory)
         executable = root / 'rebuilt'
