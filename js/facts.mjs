@@ -101,9 +101,20 @@ function nodeAt(sourceFile, handle) {
   return node;
 }
 
+// Parsed source trees are immutable. Cache sibling positions, while children() continues
+// returning a fresh list to callers. A long module otherwise rescans its entire root for
+// every occurrence of every binding.
+const CHILD_POSITIONS = new WeakMap();
 function handleOf(node) {
   const parts = [];
-  for (let child = node; child.parent; child = child.parent) parts.push(children(child.parent).indexOf(child));
+  for (let child = node; child.parent; child = child.parent) {
+    let positions = CHILD_POSITIONS.get(child.parent);
+    if (!positions) {
+      positions = new Map(children(child.parent).map((value,index)=>[value,index]));
+      CHILD_POSITIONS.set(child.parent,positions);
+    }
+    parts.push(positions.get(child) ?? -1);
+  }
   return parts.reverse().join('.');
 }
 
@@ -1976,6 +1987,7 @@ class Facts {
     this.symbols = new Map();
     this.examined = new Map();
     this.identifiers = null;
+    this.identifierSymbols = new Map();
     this.dynamicSites = null;
   }
 
@@ -2046,6 +2058,23 @@ class Facts {
     visit(this.sourceFile);
     this.identifiers = index;
     return index;
+  }
+
+  // Resolve each spelling's candidates once. Minified modules reuse the same short name
+  // in many scopes; examining each binding must not resolve every other scope again.
+  identifiersFor(spelling, symbol) {
+    let index = this.identifierSymbols.get(spelling);
+    if (!index) {
+      index = new Map();
+      for (const node of this.identifierIndex().get(spelling) ?? []) {
+        const found = this.resolve(node);
+        const values = index.get(found);
+        if (values) values.push(node);
+        else index.set(found,[node]);
+      }
+      this.identifierSymbols.set(spelling,index);
+    }
+    return index.get(symbol) ?? [];
   }
 
   // Direct eval calls and with statements, which can read and write any binding whose scope contains them.
@@ -2129,12 +2158,11 @@ class Facts {
       const name = declarationName(declaration);
       if (ts.isIdentifier(name)) spellings.add(name.escapedText);
     }
-    const index = this.identifierIndex();
-    const candidates = [...spellings].flatMap((spelling) => index.get(spelling) ?? []).sort((a, b) => a.pos - b.pos);
+    const candidates = [...spellings].flatMap((spelling) => this.identifiersFor(spelling,symbol))
+      .sort((a, b) => a.pos - b.pos);
     const occurrences = [];
     const nodes = [];
     for (const node of candidates) {
-      if (this.resolve(node) !== symbol) continue;
       const roles = rolesOf(node);
       nodes.push(node);
       occurrences.push({ s: start(node, sourceFile), e: node.end, h: handleOf(node), roles, chain: chainOf(node) });

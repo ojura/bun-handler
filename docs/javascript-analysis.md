@@ -52,3 +52,9 @@ uses the compiler's isolated environment and process cleanup, and checks the
 same binding results through that executable's Bun runtime. It does not launch
 the original application. Compiler/native validation requires the repository's
 usual explicit source executable and isolation setup.
+
+Parsed trees remain immutable during analysis. Sibling positions and each
+spelling's resolved symbol groups are cached, so repeated short minified names
+do not rescan every other scope. Public handles, occurrence order and refusal
+records remain unchanged. The indexing tests also check that returned child
+lists are independent and that separate modules keep distinct bindings.
