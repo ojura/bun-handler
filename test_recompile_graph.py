@@ -130,10 +130,25 @@ class RecompileGraphTests(unittest.TestCase):
             paths.append(Path(directory))
             return CompileResult(fixture(generated=True), 'fixture', 'fixture', ())
 
-        with mock.patch.object(r, '_compile_runtime', side_effect=compile_):
+        from test_recompile_compare import report
+        checked = report([m['name_str'] for m in self.image.source_modules()])
+        with mock.patch.object(r, '_compile_runtime', side_effect=compile_), \
+                mock.patch.object(r, 'compare_rebuilt', return_value=checked) as compare_:
             result = r.recompile_with_embedded_runtime(self.data, changed)
+        compare_.assert_called_once()
+        self.assertEqual(compare_.call_args.args[0], self.data)
+        self.assertIn('2 modules checked', result.diagnostics[0])
         self.assertEqual(result.executable, fixture(generated=True))
         self.assertFalse(paths[0].exists())
+
+    def test_source_comparison_refusal_prevents_returning_compiler_output(self):
+        built = CompileResult(fixture(generated=True), 'fixture', 'fixture', ())
+        with mock.patch.object(r, '_compile_runtime', return_value=built), \
+                mock.patch.object(r, 'compare_rebuilt', side_effect=EmbeddedCompileError(
+                    'source comparison refused /$bunfs/root/other.js')) as compare_:
+            with self.assertRaisesRegex(EmbeddedCompileError, 'source comparison refused'):
+                r.recompile_with_embedded_runtime(self.data)
+        compare_.assert_called_once()
 
     def test_source_identity_validation_happens_before_compilation(self):
         changed = h.extract_js(self.data).replace(b'2f2462756e66732f726f6f742f636c69',

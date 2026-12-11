@@ -16,6 +16,7 @@ import tempfile
 
 import bun_handler as h
 from embedded_compiler import EmbeddedCompileError, _compile_runtime
+from recompile_compare import compare_rebuilt, comparison_diagnostics
 
 PREFIX = '/$bunfs/root/'
 TEXT_NAME = re.compile(r'(.+)-[a-z0-9]{8}(\.[^.]+)')
@@ -270,15 +271,12 @@ def recompile_with_embedded_runtime(runtime_data, modified_source=None, *, timeo
     The normal repacker validates its module identities before compilation. This
     function executes the compiler but does not execute the rebuilt application.
     Its fixed options retain top-level declarations, built-in import specifiers
-    and annotated calls, and prevent tested substitutions of runtime reads and
-    require operations that remain in the output. Unused bare require, module
-    or exports statements can still disappear. Assignments to exports or
-    module.exports properties can be rewritten and accepted. Extra modules are
-    refused. For extra JavaScript, the diagnostic mentions helper generation as
-    a possible cause.
-    It restores shared leading comments from the original graph. Bun can still
-    rename nested bindings, merge property reads into destructuring, remove node:
-    prefixes from imports, and change function source and stack positions.
+    and annotated calls. Every original source module's actual printed output is
+    compared with its materialized input through the shared parser and binding
+    model. Unsupported changes refuse the result with module and source positions.
+    Shared comments, module/resource identities and bytecode are also checked.
+    Permitted nested renaming and other supported printer changes are counted in
+    diagnostics, including computed synchronous requires that remain unanalyzed.
     Unsupported graphs and compiler failures raise EmbeddedCompileError; invalid
     Python arguments and filesystem errors use TypeError, ValueError and OSError.
     """
@@ -300,7 +298,9 @@ def recompile_with_embedded_runtime(runtime_data, modified_source=None, *, timeo
                 source_image, directory, original_sources)
             del source_image, source_data
             result = _compile_runtime(data, options, directory, timeout, records, entry_name)
-            _validate_resources(h.BunImage(result.executable), expected, generated_names)
-            return result
+            rebuilt = h.BunImage(result.executable)
+            _validate_resources(rebuilt, expected, generated_names)
+            comparison = compare_rebuilt(data, records, rebuilt, timeout=timeout)
+            return result._replace(diagnostics=result.diagnostics + comparison_diagnostics(comparison))
     except (h.BunFormatError, NotImplementedError) as error:
         raise EmbeddedCompileError(str(error)) from error
