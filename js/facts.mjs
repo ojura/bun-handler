@@ -7,8 +7,8 @@
 //
 // Protocol: UTF-8 JSON, one value per line, on stdin and stdout. Only protocol messages go to stdout.
 //   - The first line the helper writes is {"hello": {"protocol": 1, "helper": "pfg-facts",
-//     "revision": R, "node": ..., "typescript": ...}}, where R is the number this process read from
-//     the caller supplies when it starts the protocol.
+//     "revision": R, "node": ..., "typescript": ...}}, where R is the number the caller
+//     supplies when it starts the protocol.
 //   - A request is {"id": n, "op": ..., ...}. Its reply is {"id": n, "ok": true, "result": ...} or
 //     {"id": n, "ok": false, "error": {"kind": "request" | "internal", "message": ...}}. The kind is
 //     "request" when the request is malformed or refers to a module, node or binding that does not

@@ -1,9 +1,12 @@
 # Recompile comparison draft
 
-Status: review-owner requirements recorded on 2026-11-11. The comparison, called
-R1 in the review, is not implemented. The shared TypeScript parser and binding
-model are maintained in [`js/facts.mjs`](javascript-analysis.md); production
-comparison integration remains in progress. The development reference in
+Status: the original R1 requirements are implemented by the ordered comparison
+in `js/recompile_compare.mjs`; integration into the compiler is in progress.
+`compareModule` compares parsed syntax and bindings; `compareGraph` first checks
+incoming static and literal synchronous-require edges before permitting default
+export lowering. It reports nested binding/function-name changes and computed
+requires. The shared parser and binding model remain in
+[`js/facts.mjs`](javascript-analysis.md). The development reference in
 [`tests/recompile-reference/`](../tests/recompile-reference/README.md) preserves
 research code and cases; its inclusion does not select a production design.
 
@@ -99,8 +102,8 @@ The fold and statement conditions in the next section further restrict this list
 ## Fold and statement conditions
 
 These conditions preserve the relevant substance of the fold review's section 7,
-with the later R1 restrictions applied. They are requirements for a future
-checker, not descriptions of every decision the research tool currently makes.
+with the later R1 restrictions applied. They are the production comparison requirements; the preserved research tool
+has its own historical decisions.
 
 - A conditional fold may discard a test only when every evaluated part is a
   literal, `void 0`, global `undefined`/`Infinity`/`NaN`, or an operator applied
@@ -177,7 +180,7 @@ Two harmless controls must be refused as unsupported:
 
 - `control-top-removed-fn`: R8 retains unused top-level code. Removing it is
   outside the required transformation list. The research reference accepts this
-  pair, while planned R1 refuses it.
+  pair, while R1 refuses it.
 - `control-fold-if-effect-test-kept`: `if(void g()){h()}` becoming
   `if(void g()){}` retains evaluation and is harmless, but the current rule does
   not permit `void` of an arbitrary expression as the test. Add such a rule only
@@ -220,3 +223,13 @@ differences from this specification are documented in
 [`tests/recompile-reference/README.md`](../tests/recompile-reference/README.md).
 The matcher-specific probes remain data for the existing external matcher.
 Their historical names and labels are not a replacement for this specification.
+
+## Comparison checks
+
+Run `/path/to/node --test tests/js/recompile-compare.test.mjs`. The suite includes
+the 82 preserved pairs, the class examples, and negative cases for tagged raw
+text, binding swaps, lexical initialization, discarded top-level await, default
+export cycles/self-require, and global reads. The graph resolver can use the
+embedded runtime's actual resolution; the standalone fallback handles absolute
+and relative module names and an unambiguous `.js` suffix. A literal incoming
+require is conservatively retained even when its callee is locally bound.

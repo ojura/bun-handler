@@ -1,0 +1,169 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {compareModule,compareGraph,RecompileDifference} from '../../js/recompile_compare.mjs';
+import {pairs as planted} from '../recompile-reference/planted/pairs.mjs';
+import {pairs as classes} from '../recompile-reference/matcher/definitions/r1_class_pairs.mjs';
+const controls=new Set(['control-fold-short-circuit','control-paren-redundant',
+ 'control-paren-after-fold','control-paren-void0-chain','control-unused-stmt',
+ 'control-empty-stmt','control-template-fold']);
+for(const [name,a,b]of planted) test('planted: '+name,()=>{
+ if(controls.has(name)) assert.ok(compareModule(a,b));
+ else assert.throws(()=>compareModule(a,b),RecompileDifference);
+});
+for(const [name,a,b]of classes) test('class: '+name,()=>{
+ // Python checks the banner against the original graph prefix.
+ if(name==='r1-banner-and-path-comment') return;
+ const accept=name.startsWith('r1-') || name==='refuse-nested-function-rename-name-read';
+ const run=()=>compareGraph([{name:'/module.js',before:a,after:b}]);
+ if(accept) assert.ok(run()); else assert.throws(run,RecompileDifference);
+});
+const refused=[
+ ['bare require','require;export const x=1','export const x=1'],
+ ['bare module','module;export const x=1','export const x=1'],
+ ['bare exports','exports;export const x=1','export const x=1'],
+ ['unbound typeof','typeof ACCESSOR;export const x=1','export const x=1'],
+ ['typeof TDZ','export function f(){typeof x;let x=1}','export function f(){let x=1}'],
+ ['switch TDZ','export function f(n){switch(n){case 1:let x=1;break;case 2:x;return 2}}',
+  'export function f(n){switch(n){case 1:let x=1;break;case 2:return 2}}'],
+ ['loop iterable TDZ','export function f(){for(let x of(x?[]:[])){} }',
+  'export function f(){for(let x of[]){} }'],
+ ['closure TDZ','export function f(){let g=()=>{x;};g();let x=1}',
+  'export function f(){let g=()=>{};g();let x=1}'],
+ ['parameter TDZ','export function f(a=(()=>{b;return 1})(),b=2){}',
+  'export function f(a=(()=>{return 1})(),b=2){}'],
+ ['free exports rewrite','exports.value=1;export{}','const exports={value:1};export{}'],
+ ['free module rewrite','module.exports.value=1;export{}','const module={exports:{value:1}};export{}'],
+ ['commonjs wrapper','require("x");export const v=1',
+  'var f=()=>{require("x")};f();export const v=1'],
+ ['reflect getter','var a=Reflect.p,b=Reflect.q;export{a,b}','var{p:a,q:b}=Reflect;export{a,b}'],
+ ['import read merge','import X from "x";var a=X.p,b=X.q;export{a,b}',
+  'import X from "x";var{p:a,q:b}=X;export{a,b}'],
+ ['base assigned merge','var X=g();X=h();var a=X.p,b=X.q;export{a,b}',
+  'var X=g();X=h();var{p:a,q:b}=X;export{a,b}'],
+ ['merge keys reordered','var X=g();var a=X.p,b=X.q;export{a,b}',
+  'var X=g();var{q:b,p:a}=X;export{a,b}'],
+ ['destructure lexical kind','var X=g();let a=X.p,b=X.q;export{a,b}',
+  'var X=g();let{p:a,q:b}=X;export{a,b}'],
+ ['template raw','export const x=tag\x60\\x61\x60','export const x=tag\x60a\x60'],
+ ['template raw head','export const x=tag\x60\\x61${value}\x60','export const x=tag\x60a${value}\x60'],
+ ['template raw tail','export const x=tag\x60${value}\\x61\x60','export const x=tag\x60${value}a\x60'],
+ ['template value','export const x=\x60a${1}b${value}\x60','export const x=\x60a2b${value}\x60'],
+ ['template effect','export const x=\x60a${effect()}b${value}\x60','export const x=\x60ab${value}\x60'],
+ ['template TLA','export const x=\x60a${false&&await p}\x60','export const x=\x60afalse\x60'],
+ ['nested condition TLA','export const x=(false&&await p)?a():b()','export const x=b()'],
+ ['logical left TLA','export const x=(true||(await p))&&value','export const x=value'],
+ ['test operand TLA','if(x&&(true||await p))go();','if(x)go();'],
+ ['tagged empty substitution','export const x=tag\x60a${""}b\x60','export const x=tag\x60ab\x60'],
+ ['binding swap','export function f(a,b){return[a,b]}','export function f(c,d){return[d,c]}'],
+ ['nested capture change','export function f(a){function g(a){return a}return g(a)}',
+  'export function f(a){function g(b){return a}return g(a)}'],
+ ['eval rename','export function f(a){eval("a");return a}','export function f(b){eval("a");return b}'],
+ ['eval removal','export function f(a){eval("let a=2");a;}','export function f(a){eval("let a=2");}'],
+ ['directive activated','export function f(){;"use strict";return 1}','export function f(){"use strict";return 1}'],
+ ['async function lowering','export function f(x){if(x){async function g(){}return g}}',
+  'export function f(x){if(x){let g=async function(){};return g}}'],
+ ['block function placement','export function f(x){if(x){go();function g(){}return g}}',
+  'export function f(x){if(x){go();let g=function(){};return g}}'],
+ ['function body declaration lowering','export function f(){function g(){}return g}',
+  'export function f(){let g=function(){};return g}'],
+ ['arrow default','export default()=>1','var x_default=()=>1;export{x_default as default}'],
+ ['default extra use','export default g()','var x_default=g();go(x_default);export{x_default as default}'],
+ ['default added named export','export default g()','var x_default=g();export{x_default as default,x_default}'],
+ ['default eval','export default eval("x_default")','var x_default=eval("x_default");export{x_default as default}'],
+ ['import alias change','import{x}from"node:path";export{x}','import{x}from"path";export{x}'],
+ ['namespace export changed','export*as x from"a"','export*as y from"a"'],
+ ['nonmodule import meta','export const x=import.meta.main','export const x=true'],
+ ['negative zero','export const x=-0','export const x=0'],
+ ['bigint number','export const x=1n','export const x=1'],
+ ['changed instanceof','export const x=a instanceof B','export const x=a in B'],
+ ['for in to of','for(const x in values)go(x);','for(const x of values)go(x);'],
+ ['optional call','a?.()','a()'],
+ ['class static','class X{static a=1}','class X{a=1}'],
+ ['regex flags','export const x=/a/i','export const x=/a/g'],
+ ['removed coercion','export function f(x){+x;return 1}','export function f(x){return 1}'],
+ ['removed template coercion','export function f(x){\x60${x}\x60;return 1}','export function f(x){return 1}'],
+ ['removed spread','export function f(x){[...x];return 1}','export function f(x){return 1}'],
+ ['computed object effect','export function f(x){({[x]:1});return 1}','export function f(x){return 1}'],
+];
+for(const [name,a,b]of refused) test('refuses: '+name,()=>{
+ assert.throws(()=>compareGraph([{name:'/module.js',before:a,after:b}]),RecompileDifference);
+});
+const accepted=[
+ ['initialized lexical','export function f(){let a=1;a;return a}','export function f(){let a=1;return a}'],
+ ['initialized typeof','export function f(){let a=1;typeof a;return a}','export function f(){let a=1;return a}'],
+ ['hoisted var','export function f(){a;var a=1;return a}','export function f(){var a=1;return a}'],
+ ['loop body initialized','export function f(values){for(let x of values){x;go()}}',
+  'export function f(values){for(let x of values){go()}}'],
+ ['same switch case initialized','export function f(n){switch(n){case 1:let x=1;x;go(x)}}',
+  'export function f(n){switch(n){case 1:let x=1;go(x)}}'],
+ ['template partial','export const x=\x60a${""}b${value}c${1+2}\x60','export const x=\x60ab${value}c3\x60'],
+ ['template escape','export const x=\x60\\x61${value}b\x60','export const x=\x60a${value}b\x60'],
+ ['tagged same raw','export const x=tag\x60\\x61${!0}b\x60','export const x=tag\x60\\x61${true}b\x60'],
+ ['short circuit skipped call','export const x=(true||go())?left:right','export const x=left'],
+ ['logical keep left','export const x=(0===1)&&go()','export const x=(0===1)'],
+ ['truth operand','if(x&&true)go()','if(x)go()'],
+ ['untaken else','if(true){go()}else{never()}','if(!0){go()}else{}'],
+ ['numeric value','export const x=1_000','export const x=1000'],
+ ['bigint value','export const x=0x10n','export const x=16n'],
+ ['nested unused conditional','export function f(x,y,z){x?y:z}','export function f(x,y,z){x||z}'],
+];
+for(const [name,a,b]of accepted) test('accepts: '+name,()=>assert.ok(compareModule(a,b)));
+test('reports nested binding and function-name changes',()=>{
+ const r=compareModule('export function f(a){let b=()=>a;function g(){return b()}return g()}',
+ 'export function f(c){let d=()=>c;function h(){return d()}return h()}');
+ assert.equal(r.renamedBindings,3);assert.equal(r.changedFunctionNames,2);
+});
+test('a rule can be disabled',()=>{
+ assert.throws(()=>compareModule('export const x=false?left:right','export const x=right',
+ {disabledRules:['constant-conditional']}),RecompileDifference);
+});
+test('failure carries both locations and module',()=>{
+ assert.throws(()=>compareGraph([{name:'/source.js',before:'export const x=1;',after:'export const x=2;'}]),e=>{
+ assert.equal(e.module,'/source.js');assert.equal(e.before.column,16);assert.equal(e.after.offset,15);
+ return e instanceof RecompileDifference;
+ });
+});
+for(const [name,edge]of [
+ ['static import','import v from "./target.js";export{v}'],
+ ['static reexport','export*from"./target.js"'],
+ ['literal require','export const x=require("./target.js")'],
+ ['import.meta.require','export const x=import.meta.require("./target.js")'],
+ ['member require','export const x=module.require("./target.js")'],
+ ['element require','export const x=module["require"]("./target.js")'],
+]) test('graph incoming '+name,()=>{
+ assert.throws(()=>compareGraph([
+ {name:'/entry.js',before:edge,after:edge},
+ {name:'/target.js',before:'export default go()',after:'var value=go();export{value as default}'},
+ ]),RecompileDifference);
+});
+test('graph checks a static cycle',()=>{
+ assert.throws(()=>compareGraph([
+ {name:'/entry.js',before:'import "./target.js"',after:'import "./target.js"'},
+ {name:'/target.js',before:'import "./entry.js";export default go()',
+ after:'import "./entry.js";var value=go();export{value as default}'},
+ ]),RecompileDifference);
+});
+test('graph checks self require',()=>{
+ assert.throws(()=>compareGraph([{name:'/target.js',before:'require("./target.js");export default go()',
+ after:'require("./target.js");var value=go();export{value as default}'}]),RecompileDifference);
+});
+test('graph reports computed requires',()=>{
+ const r=compareGraph([
+ {name:'/entry.js',before:'require(path);import.meta.require(other)',after:'require(path);import.meta.require(other)'},
+ {name:'/target.js',before:'export default go()',after:'var value=go();export{value as default}'},
+ ]);
+ assert.equal(r.computedRequires,2);assert.equal(r.rules['default-export-lowering'],1);
+});
+test('single module needs graph permission for default lowering',()=>{
+ assert.throws(()=>compareModule('export default go()','var value=go();export{value as default}'),RecompileDifference);
+});
+test('runtime resolver determines literal edge',()=>{
+ assert.throws(()=>compareGraph([
+ {name:'/entry.js',before:'require("alias")',after:'require("alias")'},
+ {name:'/target.js',before:'export default go()',after:'var value=go();export{value as default}'},
+ ],{resolve:(from,spec)=>spec==='alias'?'/target.js':null}),RecompileDifference);
+});
+test('module inputs have unique names and text',()=>{
+ assert.throws(()=>compareGraph([{name:'/a.js',before:'',after:''},{name:'/a.js',before:'',after:''}]),TypeError);
+ assert.throws(()=>compareGraph([{name:'/a.js',before:1,after:''}]),TypeError);
+});
